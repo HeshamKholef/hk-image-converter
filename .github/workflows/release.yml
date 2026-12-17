@@ -10,7 +10,7 @@ jobs:
       - name: Build .deb
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          ./build-deb.sh "$VERSION"
+          bash build-deb.sh "$VERSION"
       - name: Attach .deb to release
         env:
           GH_TOKEN: ${{ github.token }}
