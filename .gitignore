@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+dist/
+converted/
+*.hkc
+*.hkencrypt
+*.hkkey
+.DS_Store
