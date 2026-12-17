@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=HK Image Converter
+GenericName=Image Converter
+Comment=Convert, edit, watermark, sign and encrypt photos — one or a whole folder
+Exec=hk-image-converter
+Icon=hk-image-converter
+Terminal=false
+Categories=Graphics;Photography;RasterGraphics;
+Keywords=image;photo;picture;convert;resize;compress;watermark;encrypt;master-key;batch;webp;jpg;png;exif;metadata;favicon;rename;
+StartupWMClass=net.hkmedia.HkImageConverter

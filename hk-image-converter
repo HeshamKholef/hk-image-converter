@@ -1,0 +1,2647 @@
+#!/usr/bin/python3
+"""HK Image Converter — convert, edit, watermark, sign and encrypt photos.
+One photo or a whole folder. Local only, nothing leaves your computer.
+"""
+import base64
+import io
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+for _p in (Path(__file__).resolve().parent,
+           Path("/usr/lib/hk-image-converter"),
+           Path.home() / ".local/lib/hk-image-converter"):
+    if (_p / "hkcore.py").is_file():
+        sys.path.insert(0, str(_p))
+        break
+import hkcore  # noqa: E402
+
+CONFIG_DIR = Path.home() / ".config/hk-image-converter"
+STATE_FILE = CONFIG_DIR / "state.json"
+DEFAULTS = {"output_dir": "", "format": "jpg", "quality": 90,
+            "recursive": True, "keep_structure": True,
+            "master_pub": "", "master_fingerprint": "",
+            "stamp_author": "", "stamp_copyright": "",
+            "copyright_style": "c_year_name", "copyright_custom": "",
+            "watermark_text": "© Hesham Kholef",
+            "rename_prefix": "photo", "rename_separator": "_",
+            "rename_start": 1, "rename_digits": 3, "rename_suffix": "",
+            "rename_sort": "name", "rename_mode": "inplace"}
+
+HELP_SECTIONS = [
+    ("Welcome 👋", """HK Image Converter turns your photos into whatever you need — one photo, or a whole folder at once. Everything happens on your computer. Nothing is uploaded, ever.
+
+The golden rule of this app: EVERYTHING works on one photo OR a whole folder. Add photos, add a folder, or just drag & drop them in. Set your options, press the big Convert button, and watch the progress bar. Your originals are never overwritten or deleted — results go to an output folder (by default a "converted" folder next to your photos)."""),
+    ("Convert 🔁", """Change photo formats: JPG, PNG, WebP, BMP, TIFF, GIF, ICO (and AVIF if your system supports it).
+
+• JPG — smallest, best for photos and sharing.
+• PNG — lossless, supports transparency, best for logos/screenshots.
+• WebP — modern, tiny files, great for websites.
+• TIFF — big and lossless, best for print.
+• ICO — Windows icons / favicons.
+
+Quality slider: higher = prettier and bigger. 85–92 is the sweet spot for JPG/WebP. Target size: type e.g. 500 and the app squeezes each photo under 500 KB automatically — handy for upload limits.
+
+Batch folders: tick "Include subfolders" to process a whole tree, and "Keep folder structure" so the output mirrors your folders. Rename pattern: holiday_{n:03d} gives holiday_001, holiday_002… You can also use {name} and {date}."""),
+    ("Resize & compress 📐", """Resize modes:
+• width / height — set one side, the other follows the proportions.
+• percent — 50% makes everything half size.
+• exact — force exact pixels (may stretch).
+• max — fit inside a box, never upscale. Perfect for "no bigger than 1920".
+
+Combine resize + WebP + quality 82 and a 6 MB phone photo becomes ~300 KB with no visible loss."""),
+    ("Edit: rotate, flip, crop, filters 🔄", """Rotate 90/180/270 fixes sideways photos. Flip horizontal fixes mirror selfies (text readable again!).
+
+Crop to ratio cuts the centre to 1:1 (Instagram), 4:5, 3:2, 16:9 or 9:16. Filters: black & white, sepia, invert, plus brightness/contrast/saturation sliders.
+
+Blur / pixelate hides faces, license plates or private details — centre region or whole image, strength slider. Borders add a frame in any colour.
+
+Press "Apply edits" at the bottom of the Edit tab to apply to the whole batch (each photo keeps its format), or combine edits with Convert — set them here, check "Preview edits", then press Convert."""),
+    ("Watermark 💧", """Stamp your name or logo on one photo or five hundred at once.
+
+Text mode writes your text (e.g. © Hesham Kholef). Image mode uses your logo file — a PNG with transparency looks best. Choose position (corners or centre), opacity (30% is classy, 100% is bold) and size as a percentage of the photo width. The preview shows exactly how it will look before you commit. Press "Apply watermark" to stamp the whole batch."""),
+    ("Signature & metadata ✍️", """Every photo file carries hidden data (EXIF): camera, date, sometimes GPS location.
+
+Signature stamps YOUR author name and copyright inside that data — invisible on the photo, but proof it is yours, readable by any photo tool. Type your name once and pick a copyright style (© year name, Copyright © year name. All rights reserved, and more) — the app builds the line for you. Press "Apply signature" to stamp the whole batch.
+
+Strip metadata does the opposite: removes everything, including GPS, before you share. Recommended for anything personal you post online.
+
+"View metadata" shows what is inside the first selected photo."""),
+    ("Recipes ⚡", """One-click presets that set many options for you:
+• Web Ready — max 1920px, WebP, metadata stripped, watermark on.
+• Instagram — square 1080×1080 JPG.
+• Print — 300 DPI TIFF, full quality.
+• Thumbnail — max 400px JPG.
+
+Click a recipe, tweak anything you like, press Convert."""),
+    ("Encryption 🔒 — read this one", """Encryption locks a photo with a password into a .hkencrypt file. Nobody can view it — not with any photo app, not by renaming it — without the password (or your Master Key, below). It uses real AES-256 encryption, the same family banks use.
+
+Three things to remember:
+1. Forgotten password = photos lost forever. There is no reset, no backdoor, nobody can help — not even us. Choose a password you will remember, or use a Master Key.
+2. Originals are NEVER deleted by the app. After encrypting, first test that you can unlock, then delete the originals yourself if you want them gone.
+3. The .hkencrypt file is safe to store or send anywhere — it is just locked noise without the key.
+
+To unlock: in the Protect tab, Decrypt section, add the .hkencrypt files, type the password, press "Unlock with password". Old .hkc files from v1.0 still unlock the same way."""),
+    ("Master Key 🗝 — your spare house key", """A Master Key is a small key file (hk-master-key.hkkey) you create once and keep somewhere safe — a USB stick away from the computer is perfect.
+
+While a Master Key is enabled in the app, every photo you encrypt can be unlocked TWO ways: with its password, OR with the Master Key file. Forget a password? The key file saves you.
+
+⚠️ The most important rule, with an example: say you encrypt your first 10 photos with only a password. THEN you create a Master Key. Those first 10 photos can NEVER be opened by the Master Key — they were locked before the key existed. The Master Key only opens photos encrypted while it was set up and enabled in the app. So create your Master Key FIRST, before encrypting anything precious.
+
+Guard it like a house key:
+• Anyone holding the key file can open every photo it covers.
+• You can protect the key file itself with its own passphrase — safer if the USB is stolen, but one more thing to remember.
+• Losing both the password AND the Master Key = photos lost forever.
+• Keep a backup copy of the key file in a second safe place.
+
+The app itself only stores the public half of the key, so the app alone cannot decrypt anything — the key file must be presented. Removing the Master Key from the app means future photos are password-only again; old photos still need the old key file, so never throw a key file away while locked photos exist."""),
+    ("Secret message 🕵", """Hide a text message inside a photo, invisibly (steganography). The photo looks identical; only this app's Extract button reveals the text.
+
+Important: the message only survives lossless formats. The app saves PNG — if you convert that PNG to JPG or send it through an app that recompresses photos (most chat apps), the message is destroyed."""),
+    ("Tools ✏️⭐🗂👯", """Pick a tool card, then press the big button.
+• Batch Rename: rename a whole folder of photos in an organized way — 001, 002, 003… or photo_001, photo_002… Pick a preset or build your own pattern (prefix, separator, starting number, digits, suffix), choose the order (name, date modified, or date taken), and watch the live preview: old name → new name for every photo before you commit. "Rename in place" renames the files where they are (with a confirmation and an Undo button afterwards); "Copy to output folder" keeps the originals and puts renamed copies in your output folder. The original extension (.jpg, .png…) is always kept, existing files are never overwritten, and warnings in the preview show any name clashes before they happen.
+• Favicon / ICO set: from one photo, generate favicon.ico plus PNG sizes for websites and apps.
+• Contact sheet: a grid overview of a whole folder with filenames — great for catalogues.
+• Find duplicates: scans selected photos for exact and near duplicates and lists them. It never deletes anything — you decide."""),
+    ("Privacy 🛡", """Everything is local. No uploads, no accounts, no tracking, no network calls at all. Your photos and passwords never leave this computer. Passwords are never stored.
+
+Sharing photos publicly? Use Strip metadata so GPS location and camera data do not travel with them."""),
+    ("About ℹ️", """HK Image Converter is free and open source (MIT), made by Hesham Kholef / HK Media in Egypt.
+
+The About tab is our little home inside the app: who made it, and where to find more. Follow @HeshamKholef on GitHub for more free HK Media apps, star the HK Image Converter repository if it saved you time, and report bugs via "Report an issue" — real feedback from real users is how this app gets better. Links open in your browser; the app itself never phones home."""),
+    ("Tips 💡", """• One photo or a whole folder — every feature works both ways. That is the superpower.
+• Originals are never overwritten: if a name exists, the app adds -1, -2…
+• Use Preview edits + Show original to compare before a big batch.
+• Web Ready recipe + watermark = publish-ready photos in one click.
+• Encrypting something precious? Create the Master Key first, test unlock, then delete originals yourself.
+• Cancel button stops a batch safely; finished files stay finished.
+• The Log tab shows everything the app did, file by file."""),
+]
+
+
+def load_state():
+    s = dict(DEFAULTS)
+    try:
+        s.update(json.loads(STATE_FILE.read_text()))
+    except Exception:
+        pass
+    return s
+
+
+def save_state(s):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(s, indent=2))
+
+
+def cli(argv):
+    if argv and argv[0] in ("--version", "-v"):
+        print(f"HK Image Converter {hkcore.VERSION}")
+        return 0
+    if argv and argv[0] == "--self-test":
+        from PIL import Image
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "t.jpg"
+            Image.new("RGB", (64, 48), (200, 100, 50)).save(src)
+            out = hkcore.process_file(src, Path(td) / "o",
+                                      {"format": "webp"})
+            enc = hkcore.encrypt_file(src, Path(td) / "t.jpg.hkencrypt", "pw")
+            dec = hkcore.decrypt_file(enc, Path(td) / "d", password="pw")
+            assert out.is_file() and dec.read_bytes() == src.read_bytes()
+        print("self-test OK")
+        return 0
+    if argv and argv[0] == "--convert" and len(argv) >= 3:
+        files = hkcore.collect_files([argv[1]])
+        fmt = argv[3] if len(argv) > 3 else "jpg"
+        for i, f in enumerate(files, 1):
+            print(hkcore.process_file(f, argv[2], {"format": fmt},
+                                      index=i))
+        return 0
+    return None
+
+
+
+CSS = b"""
+@define-color accent_bg_color #c7512c;
+@define-color accent_color #d98a63;
+@define-color accent_fg_color #ffffff;
+
+window { background-color: #101013; }
+.hk-root { background-color: #121215; }
+headerbar {
+  background-color: #16161a;
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+  padding: 6px 12px;
+}
+.app-title { font-size: 16px; font-weight: 700; color: #ece9e6; letter-spacing: 0.1px; }
+.app-tagline { font-size: 11px; color: #a89f98; font-weight: 500; }
+.version-chip {
+  background-color: rgba(255,255,255,0.06); color: #b8b0a8;
+  border: 1px solid rgba(255,255,255,0.12); border-radius: 6px;
+  padding: 3px 9px; font-size: 11px; font-weight: 600;
+}
+button.hk-plain {
+  background-color: transparent; border: none; box-shadow: none;
+  color: #cfc9c3; font-weight: 600; font-size: 13px;
+  padding: 6px 8px; border-radius: 6px;
+}
+button.hk-plain:hover { background-color: rgba(255,255,255,0.06); color: #ffffff; }
+
+.hk-card {
+  background-color: #1a1a1f;
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 10px;
+  padding: 16px;
+}
+.hk-card-accent {
+  background-color: #1d1917;
+  border: 1px solid rgba(199,81,44,0.45);
+  border-radius: 10px;
+  padding: 16px;
+}
+.card-title { font-size: 14px; font-weight: 700; color: #ece9e6; }
+.card-sub { font-size: 11.5px; color: rgba(236,233,230,0.55); }
+.panel-title { font-size: 15px; font-weight: 700; color: #ece9e6; }
+.section-title { font-size: 13px; font-weight: 700; color: #d98a63; }
+.count-badge {
+  background-color: rgba(199,81,44,0.22); color: #e8a37e;
+  border: 1px solid rgba(199,81,44,0.45);
+  border-radius: 6px; padding: 2px 9px;
+  font-size: 11px; font-weight: 700;
+}
+.helper { font-size: 11.5px; color: rgba(236,233,230,0.52); }
+.field-label { font-size: 12.5px; font-weight: 600; color: rgba(236,233,230,0.82); }
+.preview-line {
+  font-family: monospace; font-size: 13px; font-weight: 700; color: #e8a37e;
+  background-color: rgba(0,0,0,0.35);
+  border: 1px solid rgba(255,255,255,0.1); border-radius: 8px;
+  padding: 9px 12px;
+}
+
+button.hk-btn {
+  min-height: 38px; padding: 4px 16px; border-radius: 8px;
+  font-weight: 600; font-size: 13px;
+  transition: all 120ms ease;
+}
+button.hk-primary {
+  background-color: #c7512c;
+  color: #ffffff; border: 1px solid #a63f20;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.4);
+}
+button.hk-primary:hover { background-color: #d95f33; border-color: #b84a26; }
+button.hk-primary:active { background-color: #a63f20; }
+button.hk-primary:disabled {
+  background-color: rgba(255,255,255,0.07);
+  color: rgba(236,233,230,0.35); border-color: rgba(255,255,255,0.07);
+  box-shadow: none;
+}
+button.hk-secondary {
+  background-color: #26262c; color: #ece9e6;
+  border: 1px solid rgba(255,255,255,0.13);
+}
+button.hk-secondary:hover { background-color: #2f2f36; border-color: rgba(217,138,99,0.5); }
+button.hk-ghost {
+  background-color: transparent; color: rgba(236,233,230,0.7);
+  border: 1px solid transparent;
+}
+button.hk-ghost:hover { background-color: rgba(255,255,255,0.06); color: #ffffff; }
+button.hk-big { min-height: 46px; font-size: 14.5px; border-radius: 8px; }
+button.recipe {
+  background-color: #202027;
+  border: 1px solid rgba(255,255,255,0.1); border-radius: 8px;
+  padding: 10px 12px; transition: all 120ms ease;
+}
+button.recipe:hover { background-color: #28222a; border-color: rgba(217,138,99,0.55); }
+.recipe-name { font-size: 13.5px; font-weight: 700; color: #ece9e6; }
+.recipe-desc { font-size: 11px; color: rgba(236,233,230,0.52); }
+button.tool-card {
+  background-color: #202027;
+  border: 1px solid rgba(255,255,255,0.1); border-radius: 8px;
+  padding: 16px 14px; transition: all 120ms ease;
+}
+button.tool-card:hover { background-color: #26222a; border-color: rgba(217,138,99,0.55); }
+button.tool-card:checked {
+  background-color: rgba(199,81,44,0.16);
+  border-color: #c7512c;
+  box-shadow: inset 0 0 0 1px #c7512c;
+}
+.tool-icon { font-size: 30px; }
+.tool-name { font-size: 13.5px; font-weight: 700; color: #ece9e6; }
+.tool-desc { font-size: 11px; color: rgba(236,233,230,0.52); }
+
+button.chip {
+  min-height: 36px; padding: 4px 14px; border-radius: 8px;
+  font-weight: 600; font-size: 12.5px;
+  background-color: #26262c; color: rgba(236,233,230,0.8);
+  border: 1px solid rgba(255,255,255,0.13);
+  transition: all 120ms ease;
+}
+button.chip:hover { background-color: #2f2f36; color: #ffffff; }
+button.chip:checked {
+  background-color: rgba(199,81,44,0.2); color: #f0b48f;
+  border-color: #c7512c;
+  box-shadow: inset 0 0 0 1px #c7512c;
+}
+
+notebook > header {
+  background-color: transparent; border: none;
+  border-bottom: 1px solid rgba(255,255,255,0.09);
+  padding: 0 2px;
+}
+notebook > header > tabs > tab {
+  padding: 9px 14px; margin: 0 1px; border-radius: 6px 6px 0 0;
+  color: rgba(236,233,230,0.62); font-weight: 600; font-size: 13px;
+  border: none; border-bottom: 2px solid transparent;
+  transition: all 120ms ease;
+}
+notebook > header > tabs > tab:hover { background-color: rgba(255,255,255,0.05); color: #ece9e6; }
+notebook > header > tabs > tab:checked {
+  background-color: rgba(255,255,255,0.04);
+  color: #f0b48f; border-bottom: 2px solid #c7512c;
+  box-shadow: none;
+}
+notebook > stack { background-color: transparent; border: none; }
+
+entry, dropdown > button, spinbutton {
+  background-color: #141417;
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 8px; min-height: 36px; color: #ece9e6;
+}
+entry:focus-within, dropdown > button:focus, spinbutton:focus-within {
+  border-color: rgba(217,138,99,0.7);
+  box-shadow: 0 0 0 2px rgba(199,81,44,0.25);
+}
+scale trough { background-color: rgba(255,255,255,0.12); border-radius: 4px; min-height: 5px; }
+scale highlight { background-color: #c7512c; border-radius: 4px; min-height: 5px; }
+scale slider {
+  background-color: #ece9e6; border: 2px solid #c7512c;
+  border-radius: 999px; min-width: 17px; min-height: 17px;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.5);
+}
+checkbutton check {
+  border-radius: 5px; min-width: 18px; min-height: 18px;
+  border: 1px solid rgba(255,255,255,0.28); background-color: #141417;
+}
+checkbutton check:checked { background-color: #c7512c; border-color: #c7512c; color: #ffffff; }
+progressbar trough { background-color: rgba(255,255,255,0.09); border-radius: 4px; min-height: 8px; }
+progressbar progress { background-color: #c7512c; border-radius: 4px; min-height: 8px; }
+progressbar text { font-size: 11px; font-weight: 600; color: rgba(236,233,230,0.7); }
+
+list { background-color: transparent; }
+list > row {
+  border-radius: 8px; padding: 6px 8px; margin: 2px 0;
+  border: 1px solid transparent; transition: all 120ms ease;
+}
+list > row:hover { background-color: rgba(255,255,255,0.05); }
+list > row:selected {
+  background-color: rgba(199,81,44,0.16);
+  border-color: rgba(217,138,99,0.45); color: #ffffff;
+}
+.file-name { font-size: 12.5px; font-weight: 600; color: #ece9e6; }
+.file-meta { font-size: 11px; color: rgba(236,233,230,0.48); }
+.thumb-frame {
+  border-radius: 7px; border: 1px solid rgba(255,255,255,0.14);
+  background-color: rgba(0,0,0,0.35);
+}
+.empty-icon {
+  background-color: rgba(199,81,44,0.1);
+  border: 1.5px dashed rgba(217,138,99,0.45);
+  border-radius: 12px; padding: 18px;
+}
+.empty-title { font-size: 15px; font-weight: 700; color: #ece9e6; }
+.empty-sub { font-size: 11.5px; color: rgba(236,233,230,0.52); }
+.preview-well {
+  border-radius: 10px; border: 1px solid rgba(255,255,255,0.1);
+  background-color: #1b1b20;
+  background-image:
+    linear-gradient(45deg, #22222a 25%, transparent 25%),
+    linear-gradient(-45deg, #22222a 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #22222a 75%),
+    linear-gradient(-45deg, transparent 75%, #22222a 75%);
+  background-size: 18px 18px;
+  background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+}
+button.seg {
+  min-height: 34px; padding: 3px 13px; border-radius: 8px;
+  font-weight: 600; font-size: 12px;
+  background-color: #26262c; color: rgba(236,233,230,0.78);
+  border: 1px solid rgba(255,255,255,0.12); transition: all 120ms ease;
+}
+button.seg:hover { background-color: #2f2f36; color: #ffffff; }
+button.seg:checked {
+  background-color: rgba(199,81,44,0.22); color: #f0b48f;
+  border-color: #c7512c;
+}
+
+.callout-warning {
+  background-color: rgba(214,154,58,0.09);
+  border: 1px solid rgba(214,154,58,0.35);
+  border-left: 3px solid #d69a3a;
+  border-radius: 8px; padding: 12px 14px;
+}
+.callout-text { font-size: 12px; color: #e3c491; }
+.badge-active {
+  background-color: rgba(84,160,110,0.14); color: #8fc7a5;
+  border: 1px solid rgba(84,160,110,0.45); border-radius: 6px;
+  padding: 3px 10px; font-size: 11px; font-weight: 700;
+}
+.badge-inactive {
+  background-color: rgba(255,255,255,0.06); color: rgba(236,233,230,0.58);
+  border: 1px solid rgba(255,255,255,0.16); border-radius: 6px;
+  padding: 3px 10px; font-size: 11px; font-weight: 700;
+}
+.fingerprint-chip {
+  font-family: monospace; font-size: 12px; font-weight: 700; color: #e8a37e;
+  background-color: rgba(0,0,0,0.4);
+  border: 1px solid rgba(217,138,99,0.38); border-radius: 7px;
+  padding: 5px 10px;
+}
+textview, textview text { background-color: transparent; color: rgba(236,233,230,0.86); }
+.rename-preview {
+  background-color: rgba(0,0,0,0.35);
+  border: 1px solid rgba(255,255,255,0.1); border-radius: 8px;
+  padding: 6px 4px;
+}
+.rename-old { font-family: monospace; font-size: 12px; color: rgba(236,233,230,0.55); }
+.rename-new { font-family: monospace; font-size: 12px; font-weight: 700; color: #f0b48f; }
+.rename-warn { font-size: 11.5px; font-weight: 700; color: #e3c491; }
+.rename-count { font-size: 12px; font-weight: 700; color: rgba(236,233,230,0.75); }
+.log-view { font-size: 11.5px; }
+.footer-text { font-size: 11px; color: rgba(236,233,230,0.42); }
+.footer-text link { color: #d98a63; }
+scrollbar slider { background-color: rgba(217,138,99,0.35); border-radius: 4px; min-width: 7px; min-height: 7px; }
+scrollbar slider:hover { background-color: rgba(217,138,99,0.65); }
+toast { background-color: #232329; border: 1px solid rgba(217,138,99,0.4); border-radius: 8px; }
+
+.about-hero { padding: 28px 30px 24px 30px; }
+.about-title { font-size: 27px; font-weight: 800; color: #ece9e6; letter-spacing: 0.2px; }
+.about-tagline { font-size: 13.5px; font-weight: 700; color: #d98a63; }
+.about-text { font-size: 13px; color: rgba(236,233,230,0.78); }
+.about-chip {
+  background-color: rgba(199,81,44,0.13); color: #f0b48f;
+  border: 1px solid rgba(199,81,44,0.4); border-radius: 8px;
+  padding: 9px 12px; font-size: 12.5px; font-weight: 700;
+}
+.about-logo-plate {
+  background-color: #f2efe9; border-radius: 10px; padding: 14px 22px;
+  border: 1px solid rgba(255,255,255,0.14);
+}
+button.about-logo-btn {
+  background-color: transparent; border: none; box-shadow: none; padding: 0;
+}
+button.about-logo-btn:hover .about-logo-plate {
+  background-color: #ffffff; border-color: rgba(217,138,99,0.8);
+}
+.about-small { font-size: 11.5px; color: rgba(236,233,230,0.5); }
+.about-credit { font-size: 12px; color: rgba(236,233,230,0.66); }
+"""
+
+
+def gui():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, GdkPixbuf
+
+    state = load_state()
+    app = Adw.Application(application_id="net.hkmedia.HkImageConverter")
+    files = []
+    cancel = threading.Event()
+    W = {}
+
+    # ---------------------------------------------------------- helpers
+    def dropdown(options, selected=0):
+        dd = Gtk.DropDown(model=Gtk.StringList.new(options))
+        dd.set_selected(min(selected, len(options) - 1))
+        return dd
+
+    def dd_value(dd):
+        return dd.get_model().get_string(dd.get_selected())
+
+    def dd_set(dd, value):
+        model = dd.get_model()
+        for i in range(model.get_n_items()):
+            if model.get_string(i) == value:
+                dd.set_selected(i)
+                return
+
+    def spin(lo, hi, val, step=1):
+        s = Gtk.SpinButton.new_with_range(lo, hi, step)
+        s.set_value(val)
+        return s
+
+    def scale(lo, hi, val):
+        s = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, 1)
+        s.set_value(val)
+        s.set_draw_value(True)
+        s.set_value_pos(Gtk.PositionType.RIGHT)
+        s.set_hexpand(True)
+        return s
+
+    def label(text, css=None, xalign=0, wrap=False):
+        lab = Gtk.Label(label=text, xalign=xalign, wrap=wrap)
+        if css:
+            lab.add_css_class(css)
+        return lab
+
+    def row(text, widget, width=168):
+        b = Gtk.Box(spacing=10)
+        lab = label(text, "field-label")
+        lab.set_size_request(width, -1)
+        lab.set_valign(Gtk.Align.CENTER)
+        b.append(lab)
+        widget.set_hexpand(True)
+        b.append(widget)
+        return b
+
+    def card(title, subtitle=None, accent=False):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        outer.add_css_class("hk-card-accent" if accent else "hk-card")
+        outer.append(label(title, "card-title"))
+        if subtitle:
+            outer.append(label(subtitle, "card-sub", wrap=True))
+        return outer
+
+    def btn(text, style="hk-secondary", big=False):
+        b = Gtk.Button(label=text)
+        b.add_css_class("hk-btn")
+        b.add_css_class(style)
+        if big:
+            b.add_css_class("hk-big")
+        return b
+
+    def callout(text):
+        box = Gtk.Box()
+        box.add_css_class("callout-warning")
+        box.append(label(text, "callout-text", wrap=True))
+        return box
+
+    def chip_group(options, default, on_change=None):
+        """Row of selectable chips. options=[(value,label),...].
+        Returns (box, getter, setter)."""
+        box = Gtk.Box(spacing=8)
+        box.set_halign(Gtk.Align.START)
+        state_ = {"value": default}
+        buttons = {}
+        guard = {"on": False}  # never mutate chips inside own signal
+
+        def _set_only(v):
+            guard["on"] = True
+            try:
+                for ov, ob in buttons.items():
+                    ob.set_active(ov == v)
+            finally:
+                guard["on"] = False
+
+        for value, text in options:
+            b = Gtk.ToggleButton(label=text)
+            b.add_css_class("chip")
+            b.set_active(value == default)
+            buttons[value] = b
+            box.append(b)
+
+            def toggled(btn, v=value):
+                if guard["on"]:
+                    return
+                if btn.get_active():
+                    if state_["value"] == v:
+                        return  # already selected: no change, no refresh
+                    state_["value"] = v
+                    _set_only(v)
+                    if on_change:
+                        on_change()
+                elif state_["value"] == v:
+                    _set_only(v)  # one chip always selected, silently
+            b.connect("toggled", toggled)
+
+        def setter(v):
+            if v in buttons and state_["value"] != v:
+                buttons[v].set_active(True)  # handler updates the rest
+        return box, (lambda: state_["value"]), setter
+
+    def human_size(n):
+        for unit in ("B", "KB", "MB", "GB"):
+            if n < 1024 or unit == "GB":
+                return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+            n /= 1024
+
+    def asset_path(rel):
+        """Find a bundled asset in source tree, ~/.local or /usr layout."""
+        here = Path(__file__).resolve().parent
+        for base in (here, here / "assets",
+                     Path.home() / ".local/lib/hk-image-converter",
+                     Path("/usr/lib/hk-image-converter")):
+            cand = base / rel
+            if cand.is_file():
+                return cand
+        return None
+
+    def icon_path(size=128):
+        found = asset_path(f"icons/hk-image-converter-{size}.png") \
+            or asset_path(f"assets/icons/hk-image-converter-{size}.png")
+        if found:
+            return found
+        here = Path(__file__).resolve().parent
+        for cand in (here / "hk-image-converter.png",
+                     Path.home()
+                     / f".local/share/icons/hicolor/{size}x{size}/apps"
+                     "/hk-image-converter.png",
+                     Path(f"/usr/share/icons/hicolor/{size}x{size}/apps"
+                          "/hk-image-converter.png")):
+            if cand.is_file():
+                return cand
+        return None
+
+    def on_activate(app):
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        win = Adw.ApplicationWindow(
+            application=app, title="HK Image Converter")
+        win.set_default_size(1240, 800)
+        win.set_size_request(1020, 680)
+        toast = Adw.ToastOverlay()
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.add_css_class("hk-root")
+
+        # ------------------------------------------------------ header
+        header = Adw.HeaderBar()
+        title_box = Gtk.Box(spacing=11)
+        ip = icon_path()
+        if ip:
+            img = Gtk.Image.new_from_file(str(ip))
+            img.set_pixel_size(38)
+            title_box.append(img)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        titles.set_valign(Gtk.Align.CENTER)
+        titles.append(label("HK Image Converter", "app-title"))
+        titles.append(label("One photo — or a whole folder", "app-tagline"))
+        title_box.append(titles)
+        header.set_title_widget(Gtk.Box())  # no duplicate centre title
+        header.pack_start(title_box)
+        help_btn = Gtk.Button(label="📖  Help")
+        help_btn.add_css_class("hk-plain")
+        help_btn.set_valign(Gtk.Align.CENTER)
+        header.pack_end(help_btn)
+        version_chip = label(f"v{hkcore.VERSION}", "version-chip")
+        version_chip.set_valign(Gtk.Align.CENTER)
+        header.pack_end(version_chip)
+        root.append(header)
+
+        body = Gtk.Box(spacing=14)
+        for m in ("set_margin_start", "set_margin_end", "set_margin_top"):
+            getattr(body, m)(14)
+        body.set_vexpand(True)
+        root.append(body)
+        toast.set_child(root)
+        win.set_content(toast)
+
+        def notify(msg):
+            GLib.idle_add(lambda: toast.add_toast(
+                Adw.Toast(title=str(msg)[:180], timeout=5)))
+
+        # ------------------------------------------------ left: photos
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        left.add_css_class("hk-card")
+        left.set_size_request(392, -1)
+        head_row = Gtk.Box(spacing=8)
+        head_row.append(label("🖼  Photos", "panel-title"))
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        head_row.append(spacer)
+        count_badge = label("0 photos", "count-badge")
+        count_badge.set_valign(Gtk.Align.CENTER)
+        head_row.append(count_badge)
+        left.append(head_row)
+        btn_row = Gtk.Box(spacing=8)
+        add_files = btn("＋  Add Photos", "hk-primary")
+        add_files.set_hexpand(True)
+        add_folder = btn("📁  Add Folder", "hk-secondary")
+        add_folder.set_hexpand(True)
+        clear_btn = btn("Clear", "hk-ghost")
+        for b in (add_files, add_folder, clear_btn):
+            btn_row.append(b)
+        left.append(btn_row)
+
+        list_stack = Gtk.Stack()
+        list_stack.set_vexpand(True)
+        empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        empty_box.set_valign(Gtk.Align.CENTER)
+        empty_box.set_halign(Gtk.Align.CENTER)
+        empty_icon = label("🖼", xalign=0.5)
+        empty_icon.set_markup(
+            '<span font_size="42000">🖼</span>')
+        icon_wrap = Gtk.Box()
+        icon_wrap.add_css_class("empty-icon")
+        icon_wrap.set_halign(Gtk.Align.CENTER)
+        icon_wrap.append(empty_icon)
+        empty_box.append(icon_wrap)
+        empty_box.append(label("Drop photos or a folder here",
+                               "empty-title", xalign=0.5))
+        empty_box.append(label(
+            "JPG · PNG · WebP · BMP · TIFF · GIF · ICO\n"
+            "…or use Add Photos / Add Folder above",
+            "empty-sub", xalign=0.5))
+        for child in empty_box:
+            child.set_halign(Gtk.Align.CENTER)
+        list_stack.add_named(empty_box, "empty")
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        list_scroll = Gtk.ScrolledWindow(child=listbox, vexpand=True)
+        list_scroll.set_min_content_height(118)
+        list_stack.add_named(list_scroll, "list")
+        list_stack.set_visible_child_name("empty")
+        left.append(list_stack)
+        total_label = label("", "helper")
+        left.append(total_label)
+
+        preview_stack = Gtk.Stack()
+        preview_stack.add_css_class("preview-well")
+        preview_stack.set_size_request(364, 196)
+        preview = Gtk.Picture()
+        preview.set_content_fit(Gtk.ContentFit.CONTAIN)
+        preview_stack.add_named(preview, "image")
+        prev_empty = label("Preview\nYour photo will appear here",
+                           "empty-sub", xalign=0.5)
+        prev_empty.set_valign(Gtk.Align.CENTER)
+        preview_stack.add_named(prev_empty, "empty")
+        preview_stack.set_visible_child_name("empty")
+        left.append(preview_stack)
+        prev_row = Gtk.Box(spacing=8)
+        prev_row.set_halign(Gtk.Align.CENTER)
+        show_original = Gtk.ToggleButton(label="Original")
+        show_original.add_css_class("seg")
+        refresh_prev = Gtk.Button(label="↻  Preview edits")
+        refresh_prev.add_css_class("seg")
+        prev_row.append(show_original)
+        prev_row.append(refresh_prev)
+        left.append(prev_row)
+        body.append(left)
+
+        # ------------------------------------------------ right: tabs
+        notebook = Gtk.Notebook()
+        notebook.set_hexpand(True)
+        notebook.set_show_border(False)
+        body.append(notebook)
+        tab_pages = {}
+
+        def tab(name, icon):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            for m in ("set_margin_start", "set_margin_end",
+                      "set_margin_top", "set_margin_bottom"):
+                getattr(box, m)(4)
+            sc = Gtk.ScrolledWindow(child=box, vexpand=True)
+            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            tab_label = Gtk.Box(spacing=6)
+            tab_label.append(Gtk.Label(label=icon))
+            tab_label.append(Gtk.Label(label=name))
+            idx = notebook.append_page(sc, tab_label)
+            tab_pages[name] = idx
+            return box
+
+        # --- Convert tab
+        t = tab("Convert", "🔁")
+        c = card("⚡  Recipes — one click, whole batch",
+                 "A recipe sets format, size and options for you. "
+                 "Tweak anything afterwards, then press Convert.")
+        recipe_grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        recipe_grid.set_column_homogeneous(True)
+        recipe_desc = {
+            "Web Ready": "1920px · WebP · GPS stripped · watermark",
+            "Instagram": "1080 × 1080 square JPG",
+            "Print": "300 DPI TIFF · full quality",
+            "Thumbnail": "Max 400px JPG",
+        }
+        recipe_btns = {}
+        for i, name in enumerate(hkcore.RECIPES):
+            b = Gtk.Button()
+            b.add_css_class("recipe")
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            inner.append(label(name, "recipe-name"))
+            inner.append(label(recipe_desc.get(name, ""), "recipe-desc",
+                               wrap=True))
+            b.set_child(inner)
+            recipe_btns[name] = b
+            recipe_grid.attach(b, i % 2, i // 2, 1, 1)
+        c.append(recipe_grid)
+        t.append(c)
+
+        c = card("Format & quality",
+                 "JPG/WebP quality 85–92 is the sweet spot. "
+                 "Target size squeezes each photo under a KB limit.")
+        formats = hkcore.supported_out_formats()
+        W["format"] = dropdown(formats,
+                               formats.index(state["format"])
+                               if state["format"] in formats else 0)
+        c.append(row("Convert to", W["format"]))
+        W["quality"] = scale(10, 100, state["quality"])
+        c.append(row("Quality", W["quality"]))
+        W["target_kb"] = spin(0, 20000, 0, 10)
+        c.append(row("Target size KB (0 = off)", W["target_kb"]))
+        t.append(c)
+
+        c = card("Resize",
+                 "“Max” fits photos inside a box without ever "
+                 "upscaling — perfect for “no bigger than 1920”.")
+        W["resize_mode"] = dropdown(
+            ["none", "width", "height", "percent", "exact", "max"])
+        c.append(row("Resize mode", W["resize_mode"]))
+        W["resize_w"] = spin(1, 20000, 1920)
+        W["resize_h"] = spin(1, 20000, 1080)
+        W["resize_pct"] = spin(1, 400, 50)
+        c.append(row("Width px", W["resize_w"]))
+        c.append(row("Height px", W["resize_h"]))
+        c.append(row("Percent %", W["resize_pct"]))
+        t.append(c)
+
+        c = card("Output",
+                 "Originals are never overwritten or deleted. "
+                 "Rename pattern example: holiday_{n:03d} → "
+                 "holiday_001, holiday_002…")
+        out_row = Gtk.Box(spacing=8)
+        W["output_dir"] = Gtk.Entry(
+            placeholder_text="Empty = “converted” folder next to photos")
+        W["output_dir"].set_text(state["output_dir"])
+        W["output_dir"].set_hexpand(True)
+        out_pick = btn("Choose…", "hk-secondary")
+        out_row.append(W["output_dir"])
+        out_row.append(out_pick)
+        c.append(row("Output folder", out_row))
+        W["rename"] = Gtk.Entry(
+            placeholder_text="Rename pattern — {name} {n} {date}, "
+                             "empty = keep name")
+        c.append(row("Rename", W["rename"]))
+        checks = Gtk.Box(spacing=18)
+        W["recursive"] = Gtk.CheckButton(label="Include subfolders")
+        W["recursive"].set_active(state["recursive"])
+        W["keep_structure"] = Gtk.CheckButton(
+            label="Keep folder structure in output")
+        W["keep_structure"].set_active(state["keep_structure"])
+        checks.append(W["recursive"])
+        checks.append(W["keep_structure"])
+        c.append(checks)
+        t.append(c)
+
+        run_btn = btn("Add photos to begin", "hk-primary", big=True)
+        run_btn.set_sensitive(False)
+        t.append(run_btn)
+
+        # --- Edit tab
+        t = tab("Edit", "✂️")
+        c = card("Rotate & flip",
+                 "Rotate fixes sideways photos. Flip horizontal fixes "
+                 "mirror selfies — text becomes readable again. "
+                 "Watch the preview on the left.")
+        rot_row = Gtk.Box(spacing=8)
+        rot_row.append(label("Rotate", "field-label"))
+        rot_box, W["rotate_get"], W["rotate_set"] = chip_group(
+            [(0, "0°"), (90, "⟳ 90°"), (180, "180°"), (270, "⟲ 90°")],
+            0, on_change=lambda: refresh_preview())
+        rot_row.append(rot_box)
+        c.append(rot_row)
+        flip_row = Gtk.Box(spacing=8)
+        flip_row.append(label("Flip", "field-label"))
+        W["flip_h"] = Gtk.ToggleButton(label="⇋  Horizontal (mirror fix)")
+        W["flip_h"].add_css_class("chip")
+        W["flip_v"] = Gtk.ToggleButton(label="⇵  Vertical")
+        W["flip_v"].add_css_class("chip")
+        for b in (W["flip_h"], W["flip_v"]):
+            b.connect("toggled", lambda *_: refresh_preview())
+            flip_row.append(b)
+        c.append(flip_row)
+        t.append(c)
+
+        c = card("Crop",
+                 "Cuts the centre of the photo to a shape. "
+                 "1:1 is Instagram square, 16:9 is wide screen.")
+        crop_box, W["crop_get"], W["crop_set"] = chip_group(
+            [("", "No crop"), ("1:1", "1:1 Square"), ("4:5", "4:5"),
+             ("3:2", "3:2"), ("16:9", "16:9 Wide"), ("9:16", "9:16 Tall")],
+            "", on_change=lambda: refresh_preview())
+        c.append(crop_box)
+        t.append(c)
+
+        c = card("Filter & adjustments",
+                 "Pick a look, then fine-tune. Sliders at 100 = "
+                 "unchanged.")
+        filter_box, W["filter_get"], W["filter_set"] = chip_group(
+            [("none", "Original"), ("bw", "⬛ Black & white"),
+             ("sepia", "🟤 Sepia"), ("invert", "◐ Invert")],
+            "none", on_change=lambda: refresh_preview())
+        c.append(filter_box)
+        for key, text in (("brightness", "Brightness %"),
+                          ("contrast", "Contrast %"),
+                          ("saturation", "Saturation %")):
+            W[key] = scale(0, 200, 100)
+            W[key].connect("value-changed",
+                           lambda *_: refresh_preview())
+            c.append(row(text, W[key]))
+        t.append(c)
+
+        c = card("Blur / pixelate",
+                 "Hide faces, license plates or private details.")
+        blur_box, W["blur_get"], W["blur_set"] = chip_group(
+            [("none", "Off"), ("blur", "Blur"),
+             ("pixelate", "Pixelate")],
+            "none", on_change=lambda: refresh_preview())
+        c.append(row("Mode", blur_box))
+        region_box, W["blur_region_get"], W["blur_region_set"] = \
+            chip_group(
+                [("center", "Centre of photo"),
+                 ("whole", "Whole photo")],
+                "center", on_change=lambda: refresh_preview())
+        c.append(row("Region", region_box))
+        W["blur_strength"] = scale(1, 40, 10)
+        W["blur_strength"].connect("value-changed",
+                                   lambda *_: refresh_preview())
+        c.append(row("Strength", W["blur_strength"]))
+        t.append(c)
+
+        c = card("Border / frame",
+                 "Adds a frame around the photo. 0 = no border.")
+        W["border_px"] = spin(0, 500, 0)
+        W["border_color"] = Gtk.Entry()
+        W["border_color"].set_text("#000000")
+        c.append(row("Border px", W["border_px"]))
+        c.append(row("Border colour", W["border_color"]))
+        t.append(c)
+
+        edit_apply_btn = btn("Add photos to begin", "hk-primary",
+                             big=True)
+        edit_apply_btn.set_sensitive(False)
+        t.append(edit_apply_btn)
+        t.append(label("Apply writes edited copies to your output "
+                       "folder, each photo keeping its format. "
+                       "Originals are never overwritten. Edits also "
+                       "combine with Convert.", "helper", wrap=True))
+
+        # --- Watermark tab
+        t = tab("Watermark", "💧")
+        c = card("Watermark — one photo or five hundred",
+                 "Stamp your name or logo on the whole batch at once. "
+                 "The preview on the left shows exactly how it will "
+                 "look before you commit.")
+        c.append(label("What kind of watermark?", "section-title"))
+        wm_mode_box, W["watermark_get"], W["watermark_set"] = chip_group(
+            [("none", "Off"), ("text", "✍️  Text"),
+             ("image", "🖼  Logo image")],
+            "none", on_change=lambda: refresh_preview())
+        c.append(wm_mode_box)
+        W["watermark_text"] = Gtk.Entry()
+        W["watermark_text"].set_text(state["watermark_text"])
+        W["watermark_text"].connect("changed",
+                                    lambda *_: refresh_preview())
+        c.append(row("Text", W["watermark_text"]))
+        wm_row = Gtk.Box(spacing=8)
+        W["watermark_image"] = Gtk.Entry(
+            placeholder_text="Logo image (PNG with transparency is best)")
+        W["watermark_image"].set_hexpand(True)
+        wm_pick = btn("Choose…", "hk-secondary")
+        wm_row.append(W["watermark_image"])
+        wm_row.append(wm_pick)
+        c.append(row("Logo image", wm_row))
+        t.append(c)
+
+        c = card("Position & strength",
+                 "Opacity 30% is classy, 100% is bold. Size is a "
+                 "percentage of the photo width.")
+        pos_box, W["watermark_pos_get"], W["watermark_pos_set"] = \
+            chip_group(
+                [("top-left", "↖ Top left"), ("top-right", "↗ Top right"),
+                 ("center", "◎ Centre"),
+                 ("bottom-left", "↙ Bottom left"),
+                 ("bottom-right", "↘ Bottom right")],
+                "bottom-right", on_change=lambda: refresh_preview())
+        c.append(pos_box)
+        W["watermark_opacity"] = scale(0, 100, 30)
+        W["watermark_size"] = scale(2, 100, 18)
+        for w_ in (W["watermark_opacity"], W["watermark_size"]):
+            w_.connect("value-changed", lambda *_: refresh_preview())
+        c.append(row("Opacity %", W["watermark_opacity"]))
+        c.append(row("Size % of width", W["watermark_size"]))
+        t.append(c)
+
+        watermark_apply_btn = btn("Add photos to begin", "hk-primary",
+                                  big=True)
+        watermark_apply_btn.set_sensitive(False)
+        t.append(watermark_apply_btn)
+        t.append(label("Apply stamps every selected photo and writes "
+                       "copies to your output folder. Originals are "
+                       "never overwritten. Watermark also combines "
+                       "with Convert and recipes like Web Ready.",
+                       "helper", wrap=True))
+
+        # --- Signature tab
+        t = tab("Signature", "✍️")
+        c = card("Your signature inside the file",
+                 "Stamps your ownership into the hidden file data "
+                 "(EXIF/PNG) — invisible on the photo, but proof it "
+                 "is yours, readable by any photo tool.")
+        W["stamp_author"] = Gtk.Entry(placeholder_text="e.g. Hesham Kholef")
+        W["stamp_author"].set_text(state["stamp_author"])
+        c.append(row("Author name", W["stamp_author"]))
+        c.append(label("Copyright style — pick one, we build the "
+                       "line from your name:", "section-title"))
+        style_ids = [sid for sid, _ in hkcore.COPYRIGHT_STYLES]
+        W["copyright_style"] = dropdown(
+            [hkcore.format_copyright(sid, state["stamp_author"])
+             for sid in style_ids],
+            style_ids.index(state["copyright_style"])
+            if state["copyright_style"] in style_ids else 0)
+        c.append(W["copyright_style"])
+        copyright_preview = label("", "preview-line", wrap=True)
+        c.append(copyright_preview)
+        custom_expander = Gtk.Expander(
+            label="Use my own copyright text instead")
+        W["copyright_custom"] = Gtk.Entry(
+            placeholder_text="Your exact copyright line")
+        W["copyright_custom"].set_text(state["copyright_custom"])
+        custom_expander.set_child(W["copyright_custom"])
+        if state["copyright_custom"]:
+            custom_expander.set_expanded(True)
+        c.append(custom_expander)
+        t.append(c)
+
+        def selected_style_id():
+            # Clamp: during model updates GTK can briefly report
+            # GTK_INVALID_LIST_POSITION; never index blindly.
+            idx = W["copyright_style"].get_selected()
+            if idx >= len(style_ids):
+                idx = 0
+            return style_ids[idx]
+
+        def copyright_line():
+            custom = W["copyright_custom"].get_text().strip()
+            if custom:
+                return custom
+            return hkcore.format_copyright(
+                selected_style_id(), W["stamp_author"].get_text())
+
+        def update_copyright_preview(*_):
+            # Selection/custom-text changes ONLY update the preview.
+            # Never touch the dropdown model here: replacing/mutating
+            # the model from inside notify::selected (popup open or
+            # just closing) froze GTK4 solid (v1.1.0 bug).
+            copyright_preview.set_text("✍️  " + copyright_line())
+
+        # Author-name edits refresh the style labels, debounced, by
+        # splicing strings into the EXISTING StringList in place —
+        # no model swap, selection preserved, signals blocked.
+        _label_timer = {"id": 0}
+        _style_handler = {"id": 0}
+
+        def _refresh_style_labels():
+            _label_timer["id"] = 0
+            dd = W["copyright_style"]
+            model = dd.get_model()
+            labels = [hkcore.format_copyright(
+                sid, W["stamp_author"].get_text())
+                for sid in style_ids]
+            current = [model.get_string(i)
+                       for i in range(model.get_n_items())]
+            if labels != current:
+                selected = dd.get_selected()
+                if _style_handler["id"]:
+                    dd.handler_block(_style_handler["id"])
+                try:
+                    model.splice(0, model.get_n_items(), labels)
+                    if dd.get_selected() != selected \
+                            and selected < len(style_ids):
+                        dd.set_selected(selected)
+                finally:
+                    if _style_handler["id"]:
+                        dd.handler_unblock(_style_handler["id"])
+            update_copyright_preview()
+            return False  # one-shot timeout
+
+        def _author_changed(*_):
+            update_copyright_preview()
+            if _label_timer["id"]:
+                GLib.source_remove(_label_timer["id"])
+            _label_timer["id"] = GLib.timeout_add(
+                300, _refresh_style_labels)
+
+        W["stamp_author"].connect("changed", _author_changed)
+        W["copyright_custom"].connect(
+            "changed", update_copyright_preview)
+        _style_handler["id"] = W["copyright_style"].connect(
+            "notify::selected", update_copyright_preview)
+        update_copyright_preview()
+
+        c = card("Privacy",
+                 "Strip removes ALL hidden data, including GPS "
+                 "location, before you share. Recommended for "
+                 "anything personal you post online.")
+        W["strip_metadata"] = Gtk.CheckButton(
+            label="Strip ALL metadata instead of stamping (GPS privacy)")
+        c.append(W["strip_metadata"])
+        t.append(c)
+
+        signature_apply_btn = btn("Add photos to begin", "hk-primary",
+                                  big=True)
+        signature_apply_btn.set_sensitive(False)
+        t.append(signature_apply_btn)
+        t.append(label("Apply stamps (or strips) every selected "
+                       "photo and writes copies to your output "
+                       "folder. Originals are never overwritten. "
+                       "Signature also combines with Convert.",
+                       "helper", wrap=True))
+
+        c = card("Inspect")
+        meta_btn = btn("🔍  View metadata of first photo", "hk-secondary")
+        c.append(meta_btn)
+        meta_label = label("", "helper", wrap=True)
+        meta_label.set_selectable(True)
+        c.append(meta_label)
+        t.append(c)
+
+        # --- Protect tab
+        t = tab("Protect", "🔒")
+
+        # 1) ENCRYPT — its own clear section
+        c = card("🔒  Encrypt — lock photos with a password",
+                 "Uses the photos selected on the left. Each becomes "
+                 "a .hkencrypt file nobody can view without the "
+                 "password (or your Master Key). AES-256, the same "
+                 "family banks use.")
+        W["enc_password"] = Gtk.PasswordEntry(
+            placeholder_text="Password", show_peek_icon=True)
+        W["enc_password2"] = Gtk.PasswordEntry(
+            placeholder_text="Repeat password", show_peek_icon=True)
+        c.append(row("Password", W["enc_password"]))
+        c.append(row("Repeat", W["enc_password2"]))
+        encrypt_btn = btn("🔒  Encrypt photos", "hk-primary", big=True)
+        c.append(encrypt_btn)
+        c.append(callout(
+            "⚠️  Forgotten password = photos lost forever. There is "
+            "no reset and no backdoor. Originals are never deleted — "
+            "test that you can unlock first, then delete originals "
+            "yourself if you want them gone."))
+        t.append(c)
+
+        # 2) DECRYPT — completely separate section
+        c = card("🔓  Decrypt — unlock .hkencrypt files",
+                 "Add encrypted files, then unlock with the password "
+                 "OR with your Master Key file. The original photo "
+                 "name comes back.")
+        add_hkc = btn("＋  Add .hkencrypt files…", "hk-secondary")
+        c.append(add_hkc)
+        W["dec_password"] = Gtk.PasswordEntry(
+            placeholder_text="Password for these files",
+            show_peek_icon=True)
+        c.append(row("Password", W["dec_password"]))
+        decrypt_btn = btn("🔓  Unlock with password", "hk-primary",
+                          big=True)
+        c.append(decrypt_btn)
+        mk_unlock = btn("🗝  Unlock with Master Key file…",
+                        "hk-secondary", big=True)
+        c.append(mk_unlock)
+        c.append(label("Old .hkc files from version 1.0 unlock here "
+                       "too.", "helper", wrap=True))
+        t.append(c)
+
+        # 3) MASTER KEY — calm, uncrowded
+        c = card("🗝  Master Key — your spare house key",
+                 "Create a key file once, keep it somewhere safe "
+                 "(a USB stick away from this computer). Photos "
+                 "encrypted while it is enabled unlock with the key "
+                 "file even if you forget the password.",
+                 accent=True)
+        status_row = Gtk.Box(spacing=10)
+        master_badge = label("Master Key: Not set up", "badge-inactive")
+        master_badge.set_valign(Gtk.Align.CENTER)
+        status_row.append(master_badge)
+        fingerprint_chip = label("", "fingerprint-chip")
+        fingerprint_chip.set_valign(Gtk.Align.CENTER)
+        fingerprint_chip.set_visible(False)
+        status_row.append(fingerprint_chip)
+        c.append(status_row)
+        master_status = label("", "helper", wrap=True)
+        c.append(master_status)
+        mk_row = Gtk.Box(spacing=8)
+        mk_create = btn("Create Master Key…", "hk-primary")
+        mk_create.set_hexpand(True)
+        mk_import = btn("Use existing key file…", "hk-secondary")
+        mk_import.set_hexpand(True)
+        mk_remove = btn("Remove from app", "hk-ghost")
+        for b in (mk_create, mk_import, mk_remove):
+            mk_row.append(b)
+        c.append(mk_row)
+        W["master_passphrase"] = Gtk.PasswordEntry(
+            placeholder_text="Optional passphrase for the key file itself",
+            show_peek_icon=True)
+        c.append(row("Key passphrase", W["master_passphrase"]))
+        c.append(label("Used when creating a key file, and when "
+                       "unlocking with a passphrase-protected key. "
+                       "With a passphrase: safer if the USB is "
+                       "stolen, but one more thing to remember.",
+                       "helper", wrap=True))
+        c.append(callout(
+            "⚠️  The Master Key only opens photos encrypted AFTER it "
+            "was set up — your first 10 photos encrypted before it "
+            "existed stay password-only forever. Anyone holding the "
+            "key file can open everything it covers: guard it like "
+            "a house key. Losing both password and Master Key = "
+            "photos lost forever."))
+        t.append(c)
+
+        # 4) SECRET MESSAGE
+        c = card("🕵  Secret message inside a photo",
+                 "Hide text invisibly inside a PNG — the photo looks "
+                 "identical. Only this app's Extract reveals it. "
+                 "Converting to JPG destroys the message, so it "
+                 "saves as PNG.")
+        W["stego_text"] = Gtk.Entry(
+            placeholder_text="Write the secret message…")
+        c.append(row("Message", W["stego_text"]))
+        stego_hide = btn("🕵  Hide message in first photo",
+                         "hk-primary", big=True)
+        c.append(stego_hide)
+        stego_extract = btn("Extract message from first photo",
+                            "hk-secondary", big=True)
+        c.append(stego_extract)
+        stego_label = label("", "helper", wrap=True)
+        stego_label.set_selectable(True)
+        c.append(stego_label)
+        t.append(c)
+
+        # --- Tools tab: card grid, click a card -> controls below
+        t = tab("Tools", "🧰")
+        c = card("Tools",
+                 "Choose a tool card. Tools use the photos selected "
+                 "on the left and write to your output folder. "
+                 "Nothing is ever auto-deleted.")
+        tool_defs = [
+            ("rename", "✏️", "Batch Rename",
+             "Rename a whole folder: 001, 002… or photo_001… "
+             "with live preview and undo"),
+            ("favicon", "⭐", "Favicon / ICO set",
+             "Website icons in every size, from the first photo"),
+            ("contact", "🗂", "Contact sheet",
+             "Grid overview of the batch with filenames"),
+            ("dupes", "👯", "Find duplicates",
+             "Exact + near duplicates, listed — never auto-deleted"),
+        ]
+        tool_grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        tool_grid.set_column_homogeneous(True)
+        tool_btns = {}
+        for i, (key, icon, name, desc) in enumerate(tool_defs):
+            b = Gtk.ToggleButton()
+            b.add_css_class("tool-card")
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                            spacing=4)
+            icon_lab = label(icon, "tool-icon", xalign=0.5)
+            inner.append(icon_lab)
+            inner.append(label(name, "tool-name", xalign=0.5))
+            inner.append(label(desc, "tool-desc", xalign=0.5,
+                               wrap=True))
+            for child in inner:
+                child.set_halign(Gtk.Align.CENTER)
+            b.set_child(inner)
+            tool_btns[key] = b
+            tool_grid.attach(b, i % 4, i // 4, 1, 1)
+        c.append(tool_grid)
+        t.append(c)
+
+        tool_panel = card("✏️  Batch Rename",
+                          "Rename a whole folder of photos in an "
+                          "organized way. The preview below shows "
+                          "every old name → new name before you "
+                          "commit. Extensions are always kept.")
+        # --- Batch Rename controls (visible for the rename tool) ---
+        rename_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                             spacing=10)
+        rename_box.append(label("Quick presets — tap one, tweak "
+                                "anything after:", "section-title"))
+        preset_row = Gtk.Box(spacing=8)
+        preset_btns = []
+        for preset in hkcore.RENAME_PRESETS:
+            pb = Gtk.Button(label=preset[0])
+            pb.add_css_class("chip")
+            preset_btns.append((preset, pb))
+            preset_row.append(pb)
+        rename_box.append(preset_row)
+        W["rename_prefix"] = Gtk.Entry(
+            placeholder_text="e.g. photo — or leave empty for 001, 002…")
+        W["rename_prefix"].set_text(state["rename_prefix"])
+        rename_box.append(row("Prefix", W["rename_prefix"]))
+        sep_box, W["rename_sep_get"], W["rename_sep_set"] = chip_group(
+            [("none", "None  photo001"), ("_", "_  photo_001"),
+             ("-", "-  photo-001"), ("space", "Space  photo 001")],
+            state["rename_separator"]
+            if state["rename_separator"] in hkcore.RENAME_SEPARATORS
+            else "_",
+            on_change=lambda: refresh_rename_preview())
+        rename_box.append(row("Separator", sep_box))
+        num_row = Gtk.Box(spacing=10)
+        W["rename_start"] = spin(0, 99999, state["rename_start"])
+        num_row.append(W["rename_start"])
+        digits_box, W["rename_digits_get"], W["rename_digits_set"] = \
+            chip_group(
+                [(1, "1, 2, 3"), (2, "01, 02"), (3, "001, 002"),
+                 (4, "0001, 0002")],
+                state["rename_digits"]
+                if state["rename_digits"] in (1, 2, 3, 4) else 3,
+                on_change=lambda: refresh_rename_preview())
+        num_row.append(digits_box)
+        rename_box.append(row("Start at · digits", num_row))
+        W["rename_suffix"] = Gtk.Entry(
+            placeholder_text="Optional, e.g. web → photo_001_web.jpg")
+        W["rename_suffix"].set_text(state["rename_suffix"])
+        rename_box.append(row("Suffix (optional)", W["rename_suffix"]))
+        sort_box, W["rename_sort_get"], W["rename_sort_set"] = chip_group(
+            [("name", "By name"), ("modified", "By date modified"),
+             ("taken", "By date taken (EXIF)")],
+            state["rename_sort"]
+            if state["rename_sort"] in ("name", "modified", "taken")
+            else "name",
+            on_change=lambda: refresh_rename_preview())
+        rename_box.append(row("Order", sort_box))
+        mode_box, W["rename_mode_get"], W["rename_mode_set"] = chip_group(
+            [("inplace", "✏️  Rename in place"),
+             ("copy", "📁  Copy to output folder (originals kept)")],
+            state["rename_mode"]
+            if state["rename_mode"] in ("inplace", "copy") else "inplace",
+            on_change=lambda: refresh_rename_preview())
+        rename_box.append(row("Mode", mode_box))
+        rename_count = label("Add photos on the left to see the preview.",
+                             "rename-count", wrap=True)
+        rename_box.append(rename_count)
+        rename_preview_list = Gtk.ListBox()
+        rename_preview_list.set_selection_mode(
+            Gtk.SelectionMode.NONE)
+        rename_scroll = Gtk.ScrolledWindow(
+            child=rename_preview_list, vexpand=False)
+        rename_scroll.add_css_class("rename-preview")
+        rename_scroll.set_min_content_height(132)
+        rename_scroll.set_max_content_height(240)
+        rename_scroll.set_policy(Gtk.PolicyType.NEVER,
+                                 Gtk.PolicyType.AUTOMATIC)
+        rename_box.append(rename_scroll)
+        tool_panel.append(rename_box)
+        tool_run_btn = btn("▶  Rename photos", "hk-primary", big=True)
+        tool_panel.append(tool_run_btn)
+        undo_rename_btn = btn("↩  Undo rename", "hk-secondary",
+                              big=True)
+        undo_rename_btn.set_visible(False)
+        tool_panel.append(undo_rename_btn)
+        tools_label = label("", "helper", wrap=True)
+        tools_label.set_selectable(True)
+        tool_panel.append(tools_label)
+        t.append(tool_panel)
+        selected_tool = {"key": "rename"}
+        tool_guard = {"on": False}
+        tool_btns["rename"].set_active(True)
+
+        def select_tool(key):
+            selected_tool["key"] = key
+            tool_guard["on"] = True
+            try:
+                for k, b in tool_btns.items():
+                    if k != key and b.get_active():
+                        b.set_active(False)
+            finally:
+                tool_guard["on"] = False
+            _k, icon, name, desc = next(
+                d for d in tool_defs if d[0] == key)
+            # Panel title/subtitle are the card's first two labels.
+            tool_panel.get_first_child().set_text(f"{icon}  {name}")
+            tool_panel.get_first_child().get_next_sibling().set_text(desc)
+            rename_box.set_visible(key == "rename")
+            if key == "rename":
+                refresh_rename_preview()
+            else:
+                tool_run_btn.set_label(f"▶  Run: {name}")
+                tool_run_btn.set_sensitive(True)
+        for key, b in tool_btns.items():
+            def on_tool_toggle(btn_, k=key):
+                if tool_guard["on"]:
+                    return
+                if btn_.get_active():
+                    if selected_tool["key"] != k:
+                        select_tool(k)
+                elif selected_tool["key"] == k:
+                    tool_guard["on"] = True
+                    try:
+                        btn_.set_active(True)  # stay selected, silently
+                    finally:
+                        tool_guard["on"] = False
+            b.connect("toggled", on_tool_toggle)
+
+        # --- Log tab (before Help)
+        t = tab("Log", "📋")
+        c = card("📋  Activity log",
+                 "Everything the app did, file by file. If something "
+                 "fails, the reason is written here.")
+        log_view = Gtk.TextView(editable=False, monospace=True)
+        log_view.add_css_class("log-view")
+        log_view.set_left_margin(8)
+        log_view.set_right_margin(8)
+        log_view.set_top_margin(6)
+        log_scroll = Gtk.ScrolledWindow(child=log_view, vexpand=True)
+        log_scroll.set_min_content_height(430)
+        c.append(log_scroll)
+        log_clear = btn("Clear log", "hk-ghost")
+        log_clear.connect(
+            "clicked",
+            lambda _: log_view.get_buffer().set_text(""))
+        c.append(log_clear)
+        t.append(c)
+
+        # --- Help tab
+        t = tab("Help", "📖")
+        c = card("📖  Documentation — everything explained",
+                 "Plain language, no jargon. Search any word: "
+                 "“master”, “GPS”, “recipe”…")
+        help_search = Gtk.SearchEntry(
+            placeholder_text="Search the documentation…")
+        c.append(help_search)
+        help_view = Gtk.TextView(editable=False, wrap_mode=2,
+                                 cursor_visible=False)
+        help_view.set_left_margin(8)
+        help_view.set_right_margin(8)
+        help_view.set_top_margin(6)
+        help_scroll = Gtk.ScrolledWindow(child=help_view, vexpand=True)
+        help_scroll.set_min_content_height(430)
+        c.append(help_scroll)
+        t.append(c)
+
+        def render_help(query=""):
+            buf = help_view.get_buffer()
+            tags = buf.get_tag_table()
+            if not tags.lookup("help-title"):
+                buf.create_tag("help-title", weight=800, size_points=14,
+                               foreground="#ff8a5c",
+                               pixels_above_lines=14,
+                               pixels_below_lines=5)
+                buf.create_tag("help-body", size_points=11.5,
+                               pixels_below_lines=4)
+            buf.set_text("")
+            q = query.strip().lower()
+            shown = 0
+            for title, body_text in HELP_SECTIONS:
+                if q and q not in title.lower() \
+                        and q not in body_text.lower():
+                    continue
+                shown += 1
+                buf.insert_with_tags_by_name(
+                    buf.get_end_iter(), title + "\n", "help-title")
+                buf.insert_with_tags_by_name(
+                    buf.get_end_iter(), body_text + "\n", "help-body")
+            if not shown:
+                buf.set_text("Nothing found — try another word.")
+        render_help()
+        help_timer = {"id": None}
+
+        def _help_search_changed(e):
+            if help_timer["id"] is not None:
+                GLib.source_remove(help_timer["id"])
+            help_timer["id"] = GLib.timeout_add(
+                160, lambda: (render_help(e.get_text()), False)[1])
+        help_search.connect("search-changed", _help_search_changed)
+        help_btn.connect(
+            "clicked",
+            lambda _: notebook.set_current_page(tab_pages["Help"]))
+
+        # --- About tab (last): who made this, and where to find more
+        t = tab("About", "ℹ️")
+
+        def open_uri(uri):
+            try:
+                Gtk.show_uri(win, uri, Gdk.CURRENT_TIME)
+            except Exception as exc:  # never crash over a link
+                notify(f"Could not open link: {exc}")
+
+        def link_btn(text, uri, style="hk-secondary", big=False):
+            b = btn(text, style, big=big)
+            b.set_tooltip_text(uri)
+            b.connect("clicked", lambda _b, u=uri: open_uri(u))
+            return b
+
+        about_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                            spacing=12)
+        about_col.set_size_request(700, -1)
+        about_col.set_halign(Gtk.Align.CENTER)
+        t.append(about_col)
+
+        # Hero
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        hero.add_css_class("hk-card-accent")
+        hero.add_css_class("about-hero")
+        hero_icon = icon_path(256) or icon_path(128)
+        if hero_icon:
+            pic = Gtk.Image.new_from_file(str(hero_icon))
+            pic.set_pixel_size(112)
+            pic.set_halign(Gtk.Align.CENTER)
+            hero.append(pic)
+        hero.append(label("HK Image Converter", "about-title",
+                          xalign=0.5))
+        hero.append(label("One photo — or a whole folder",
+                          "about-tagline", xalign=0.5))
+        ver = label(f"Version {hkcore.VERSION}", "version-chip",
+                    xalign=0.5)
+        ver.set_halign(Gtk.Align.CENTER)
+        hero.append(ver)
+        about_text = label(
+            "Convert, edit, watermark, sign, rename and encrypt your "
+            "photos — one photo, or a whole folder at once. No "
+            "uploads, no accounts, no tracking: everything happens "
+            "100% locally on your computer, and your originals are "
+            "never overwritten.\n\n"
+            "Made with care by Hesham Kholef / HK Media in Egypt 🇪🇬 — "
+            "free and open source, for everyone who ever waited on "
+            "an online converter to do one file at a time.",
+            "about-text", xalign=0.5, wrap=True)
+        about_text.set_justify(Gtk.Justification.CENTER)
+        hero.append(about_text)
+        chips = Gtk.Grid(column_spacing=10, row_spacing=10)
+        chips.set_column_homogeneous(True)
+        chip_texts = ["📂  Batch everything",
+                      "🗝  Master Key encryption",
+                      "🛡  100% local & private",
+                      "❤️  Free & open source"]
+        for i, chip_text in enumerate(chip_texts):
+            chip = label(chip_text, "about-chip", xalign=0.5)
+            chip.set_halign(Gtk.Align.FILL)
+            chips.attach(chip, i % 2, i // 2, 1, 1)
+        hero.append(chips)
+        for child in hero:
+            child.set_halign(Gtk.Align.CENTER)
+        chips.set_halign(Gtk.Align.FILL)
+        about_text.set_halign(Gtk.Align.FILL)
+        about_col.append(hero)
+
+        # GitHub — drive visits to Hesham's main profile
+        gh = card("🐙  HK Media on GitHub",
+                  "More free apps like this one live on Hesham's "
+                  "GitHub. Follow along so you never miss a release — "
+                  "and if HK Image Converter saved you time, a ⭐ on "
+                  "the repository is the nicest thank-you there is.")
+        gh_follow = link_btn(
+            "⭐  Follow @HeshamKholef on GitHub",
+            "https://github.com/HeshamKholef", "hk-primary", big=True)
+        gh.append(gh_follow)
+        gh_repo = link_btn(
+            "🖼  HK Image Converter repository",
+            "https://github.com/HeshamKholef/hk-image-converter")
+        gh.append(gh_repo)
+        about_col.append(gh)
+
+        # Made by / logo / links
+        made = card("Made by")
+        logo_file = asset_path("assets/heshamkholef-logo.png") \
+            or asset_path("heshamkholef-logo.png")
+        if logo_file:
+            plate = Gtk.Box()
+            plate.add_css_class("about-logo-plate")
+            plate.set_halign(Gtk.Align.CENTER)
+            logo_pic = Gtk.Picture.new_for_filename(str(logo_file))
+            logo_pic.set_size_request(300, 61)
+            logo_pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            plate.append(logo_pic)
+            logo_btn = Gtk.Button()
+            logo_btn.add_css_class("about-logo-btn")
+            logo_btn.set_child(plate)
+            logo_btn.set_halign(Gtk.Align.CENTER)
+            logo_btn.set_tooltip_text("https://www.heshamkholef.com")
+            logo_btn.connect(
+                "clicked",
+                lambda _b: open_uri("https://www.heshamkholef.com"))
+            made.append(logo_btn)
+        made.append(label(
+            "Created by Hesham Kholef — designer & creator, "
+            "HK Media, Egypt 🇪🇬", "about-credit", xalign=0.5))
+        links = Gtk.Box(spacing=8)
+        links.set_halign(Gtk.Align.CENTER)
+        for text, uri in (
+                ("🌐  heshamkholef.com",
+                 "https://www.heshamkholef.com"),
+                ("🔥  hotshells.net", "https://hotshells.net"),
+                ("🐙  GitHub", "https://github.com/HeshamKholef"),
+                ("🐛  Report an issue",
+                 "https://github.com/HeshamKholef/"
+                 "hk-image-converter/issues")):
+            links.append(link_btn(text, uri))
+        made.append(links)
+        about_col.append(made)
+
+        for line in (
+                "© 2026 Hesham Kholef Media · "
+                "Made with ❤️ by HotShells WSP",
+                "Free & open source under the MIT License",
+                "Built with Python, GTK4 and Pillow"):
+            about_col.append(label(line, "about-small", xalign=0.5))
+
+
+        # ------------------------------------------------ bottom bar
+        bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        for m in ("set_margin_start", "set_margin_end",
+                  "set_margin_bottom", "set_margin_top"):
+            getattr(bottom, m)(14 if m != "set_margin_top" else 10)
+        prog_row = Gtk.Box(spacing=10)
+        progress = Gtk.ProgressBar(show_text=True)
+        progress.set_hexpand(True)
+        progress.set_valign(Gtk.Align.CENTER)
+        progress.set_text("Ready")
+        cancel_btn = btn("Cancel", "hk-ghost")
+        prog_row.append(progress)
+        prog_row.append(cancel_btn)
+        bottom.append(prog_row)
+        footer = Gtk.Label(xalign=0.5)
+        footer.add_css_class("footer-text")
+        footer.set_markup(
+            f"HK Image Converter {hkcore.VERSION} · "
+            "© Hesham Kholef Media · "
+            '<a href="https://www.heshamkholef.com">heshamkholef.com</a>'
+            " · Made with ❤️ by "
+            '<a href="https://hotshells.net">HotShells WSP</a>'
+            " · 100% local, nothing is uploaded")
+        bottom.append(footer)
+        root.append(bottom)
+
+        log_queue = []
+        log_timer = {"id": None}
+
+        def log(msg):
+            # Batched: a 500-file batch must not flood the UI thread
+            # with 500 buffer inserts + scrolls.
+            log_queue.append(str(msg))
+
+            def flush():
+                log_timer["id"] = None
+                if not log_queue:
+                    return False
+                buf = log_view.get_buffer()
+                buf.insert(buf.get_end_iter(),
+                           "\n".join(log_queue) + "\n")
+                log_queue.clear()
+                log_view.scroll_to_iter(buf.get_end_iter(), 0,
+                                        False, 0, 1)
+                return False
+            if log_timer["id"] is None:
+                log_timer["id"] = GLib.timeout_add(200, flush)
+
+        def set_progress(frac, text=""):
+            def _set():
+                progress.set_fraction(frac)
+                progress.set_text(text or "Ready")
+            GLib.idle_add(_set)
+
+        # ------------------------------------------------ logic
+        def gather_opts():
+            return {
+                "format": dd_value(W["format"]),
+                "quality": int(W["quality"].get_value()),
+                "target_kb": int(W["target_kb"].get_value()),
+                "resize_mode": dd_value(W["resize_mode"]),
+                "resize_w": int(W["resize_w"].get_value()),
+                "resize_h": int(W["resize_h"].get_value()),
+                "resize_pct": int(W["resize_pct"].get_value()),
+                "rotate": W["rotate_get"](),
+                "flip_h": W["flip_h"].get_active(),
+                "flip_v": W["flip_v"].get_active(),
+                "crop_ratio": W["crop_get"](),
+                "filter": W["filter_get"](),
+                "brightness": int(W["brightness"].get_value()),
+                "contrast": int(W["contrast"].get_value()),
+                "saturation": int(W["saturation"].get_value()),
+                "blur_mode": W["blur_get"](),
+                "blur_region": W["blur_region_get"](),
+                "blur_strength": int(W["blur_strength"].get_value()),
+                "border_px": int(W["border_px"].get_value()),
+                "border_color": W["border_color"].get_text(),
+                "watermark_mode": W["watermark_get"](),
+                "watermark_text": W["watermark_text"].get_text(),
+                "watermark_image": W["watermark_image"].get_text(),
+                "watermark_pos": W["watermark_pos_get"](),
+                "watermark_opacity": int(W["watermark_opacity"].get_value()),
+                "watermark_size": int(W["watermark_size"].get_value()),
+                "stamp_author": W["stamp_author"].get_text(),
+                "stamp_copyright": copyright_line(),
+                "strip_metadata": W["strip_metadata"].get_active(),
+            }
+
+        def apply_opts_to_ui(o):
+            if "format" in o:
+                dd_set(W["format"], o["format"])
+            if "quality" in o:
+                W["quality"].set_value(o["quality"])
+            if "resize_mode" in o:
+                dd_set(W["resize_mode"], o["resize_mode"])
+            if "resize_w" in o:
+                W["resize_w"].set_value(o["resize_w"])
+            if "resize_h" in o:
+                W["resize_h"].set_value(o["resize_h"])
+            if "crop_ratio" in o:
+                W["crop_set"](o["crop_ratio"])
+            if "strip_metadata" in o:
+                W["strip_metadata"].set_active(o["strip_metadata"])
+            if "watermark_mode" in o:
+                W["watermark_set"](o["watermark_mode"])
+            if "watermark_opacity" in o:
+                W["watermark_opacity"].set_value(o["watermark_opacity"])
+
+        def output_base():
+            chosen = W["output_dir"].get_text().strip()
+            if chosen:
+                return Path(chosen).expanduser()
+            if files:
+                return files[0].parent / "converted"
+            return Path.home() / "Pictures" / "converted"
+
+        # --- async list/preview machinery ---------------------------
+        # Freeze lesson (v1.2.0): decoding thumbnails/previews for a
+        # folder of big camera photos on the UI thread blocked the
+        # window for tens of seconds ("Is Not Responding"). All heavy
+        # decode work now runs in worker threads; the UI thread only
+        # builds widgets in small idle chunks. Generation counters
+        # discard stale results.
+        list_gen = {"n": 0}
+        preview_gen = {"n": 0}
+        preview_timer = {"id": None}
+
+        def _thumb_bytes(f):
+            """Decode a small thumbnail (worker thread). Returns JPEG
+            bytes or None."""
+            try:
+                img = hkcore.load_image(f, draft_size=(184, 184))
+                img = img.convert("RGB")
+                img.thumbnail((92, 92))
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", quality=80)
+                return buf.getvalue()
+            except Exception:
+                return None
+
+        def thumb_widget(f, gen):
+            frame = Gtk.Frame()
+            frame.add_css_class("thumb-frame")
+            frame.set_size_request(42, 42)
+            if f.suffix.lower() in hkcore.IMAGE_EXTS:
+                lab = Gtk.Label(label="🖼")
+                lab.set_valign(Gtk.Align.CENTER)
+                lab.set_halign(Gtk.Align.CENTER)
+                frame.set_child(lab)
+
+                def work():
+                    data = _thumb_bytes(f)
+                    if not data:
+                        return
+
+                    def apply():
+                        if gen != list_gen["n"]:
+                            return False
+                        try:
+                            pic = Gtk.Picture.new_for_paintable(
+                                Gdk.Texture.new_from_bytes(
+                                    GLib.Bytes.new(data)))
+                            pic.set_content_fit(Gtk.ContentFit.COVER)
+                            pic.set_size_request(42, 42)
+                            frame.set_child(pic)
+                        except Exception:
+                            pass
+                        return False
+                    GLib.idle_add(apply)
+                threading.Thread(target=work, daemon=True).start()
+                return frame
+            icon = "🔒" if hkcore.is_encrypted_file(f) else "📄"
+            lab = Gtk.Label(label=icon)
+            lab.set_valign(Gtk.Align.CENTER)
+            lab.set_halign(Gtk.Align.CENTER)
+            frame.set_child(lab)
+            return frame
+
+        def refresh_list():
+            list_gen["n"] += 1
+            gen = list_gen["n"]
+            n = len(files)
+            photos = sum(1 for f in files
+                         if f.suffix.lower() in hkcore.IMAGE_EXTS)
+            # Badge/buttons/stack FIRST so the UI reacts instantly,
+            # even while rows/thumbnails are still loading.
+            count_badge.set_text(
+                f"{n} file{'s' if n != 1 else ''}" if n else "0 photos")
+            if n:
+                total = 0
+                for f in files:
+                    try:
+                        total += f.stat().st_size
+                    except OSError:
+                        pass
+                total_label.set_text(
+                    f"{n} selected · {human_size(total)} total"
+                    + (" · showing first 500" if n > 500 else ""))
+                list_stack.set_visible_child_name("list")
+            else:
+                total_label.set_text("")
+                list_stack.set_visible_child_name("empty")
+            if photos:
+                run_btn.set_label(f"▶  Convert {photos} "
+                                  f"photo{'s' if photos != 1 else ''}")
+                run_btn.set_sensitive(True)
+                encrypt_btn.set_label(f"🔒  Encrypt {photos} "
+                                      f"photo{'s' if photos != 1 else ''}")
+                for b, verb in ((edit_apply_btn, "Apply edits to"),
+                                (watermark_apply_btn,
+                                 "Apply watermark to"),
+                                (signature_apply_btn,
+                                 "Apply signature to")):
+                    b.set_label(f"▶  {verb} {photos} "
+                                f"photo{'s' if photos != 1 else ''}")
+                    b.set_sensitive(True)
+            else:
+                run_btn.set_label("Add photos to begin")
+                run_btn.set_sensitive(False)
+                encrypt_btn.set_label("🔒  Encrypt photos")
+                for b in (edit_apply_btn, watermark_apply_btn,
+                          signature_apply_btn):
+                    b.set_label("Add photos to begin")
+                    b.set_sensitive(False)
+            while (r := listbox.get_first_child()):
+                listbox.remove(r)
+            todo = list(files[:500])
+
+            def build_chunk(start_i=0):
+                if gen != list_gen["n"]:
+                    return False
+                for f in todo[start_i:start_i + 25]:
+                    row_box = Gtk.Box(spacing=10)
+                    row_box.append(thumb_widget(f, gen))
+                    texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                    spacing=1)
+                    texts.set_valign(Gtk.Align.CENTER)
+                    name = label(f.name, "file-name")
+                    name.set_ellipsize(2)
+                    texts.append(name)
+                    try:
+                        meta = f"{f.suffix.lstrip('.').upper()} · " \
+                               f"{human_size(f.stat().st_size)}"
+                    except OSError:
+                        meta = f.suffix.lstrip(".").upper()
+                    texts.append(label(meta, "file-meta"))
+                    row_box.append(texts)
+                    listbox.append(row_box)
+                if start_i + 25 < len(todo):
+                    GLib.idle_add(build_chunk, start_i + 25)
+                return False
+            GLib.idle_add(build_chunk)
+            refresh_preview()
+            if "refresh_rename" in W:
+                W["refresh_rename"]()
+
+        def add_paths(paths):
+            recursive = W["recursive"].get_active()
+            exts = hkcore.IMAGE_EXTS | {hkcore.ENCRYPTED_EXT,
+                                        hkcore.LEGACY_ENCRYPTED_EXT}
+            set_progress(0, "Scanning…")
+
+            def work():
+                try:
+                    new = hkcore.collect_files(
+                        paths, recursive=recursive, exts=exts)
+                except Exception as e:
+                    log(f"✗ Could not scan: {e}")
+                    set_progress(0, "Ready")
+                    return
+
+                def merge():
+                    added = 0
+                    known = {str(f) for f in files}
+                    for f in new:
+                        if str(f) not in known:
+                            files.append(f)
+                            added += 1
+                    log(f"Added {added} file(s); {len(files)} total.")
+                    set_progress(0, "Ready")
+                    refresh_list()
+                    return False
+                GLib.idle_add(merge)
+            threading.Thread(target=work, daemon=True).start()
+
+        def current_file():
+            row_ = listbox.get_selected_row()
+            if row_ and row_.get_index() < len(files):
+                return files[row_.get_index()]
+            return files[0] if files else None
+
+        def _preview_now():
+            preview_timer["id"] = None
+            f = current_file()
+            if not f or hkcore.is_encrypted_file(f):
+                preview_gen["n"] += 1
+                preview_stack.set_visible_child_name("empty")
+                return False
+            preview_gen["n"] += 1
+            gen = preview_gen["n"]
+            show_orig = show_original.get_active()
+            opts = None if show_orig else gather_opts()
+
+            def work():
+                try:
+                    # Downscale FIRST, then run the edit pipeline on the
+                    # small copy — never full-res on a slider tick.
+                    img = hkcore.load_image(f, draft_size=(1520, 1040))
+                    img.thumbnail((760, 520))
+                    if opts is not None:
+                        # Border/blur are absolute pixels: scale them
+                        # to the preview copy so it stays truthful.
+                        try:
+                            orig_w = hkcore.image_size(f)[0] or img.width
+                        except Exception:
+                            orig_w = img.width
+                        ratio = img.width / max(1, orig_w)
+                        popts = opts
+                        if ratio < 1:
+                            popts = dict(opts)
+                            popts["border_px"] = int(
+                                opts.get("border_px", 0) * ratio)
+                            popts["blur_strength"] = max(1, int(
+                                opts.get("blur_strength", 10) * ratio))
+                        img = hkcore.apply_pipeline(img, popts)
+                        img.thumbnail((760, 520))
+                    img = img.convert("RGB")
+                    buf = io.BytesIO()
+                    img.save(buf, "JPEG", quality=85)
+                    data = buf.getvalue()
+                except Exception as e:
+                    log(f"Preview failed: {e}")
+                    return
+
+                def apply():
+                    if gen != preview_gen["n"]:
+                        return False
+                    try:
+                        preview.set_paintable(
+                            Gdk.Texture.new_from_bytes(
+                                GLib.Bytes.new(data)))
+                        preview_stack.set_visible_child_name("image")
+                    except Exception:
+                        pass
+                    return False
+                GLib.idle_add(apply)
+            threading.Thread(target=work, daemon=True).start()
+            return False
+
+        def refresh_preview(*_):
+            """Debounced: slider drags / chip clicks / typing collapse
+            into one preview render."""
+            if preview_timer["id"] is not None:
+                GLib.source_remove(preview_timer["id"])
+            preview_timer["id"] = GLib.timeout_add(140, _preview_now)
+
+        def persist():
+            state.update({
+                "output_dir": W["output_dir"].get_text(),
+                "format": dd_value(W["format"]),
+                "quality": int(W["quality"].get_value()),
+                "recursive": W["recursive"].get_active(),
+                "keep_structure": W["keep_structure"].get_active(),
+                "stamp_author": W["stamp_author"].get_text(),
+                "stamp_copyright": copyright_line(),
+                "copyright_style": selected_style_id(),
+                "copyright_custom": W["copyright_custom"].get_text(),
+                "watermark_text": W["watermark_text"].get_text(),
+                "rename_prefix": W["rename_prefix"].get_text(),
+                "rename_separator": W["rename_sep_get"](),
+                "rename_start": int(W["rename_start"].get_value()),
+                "rename_digits": W["rename_digits_get"](),
+                "rename_suffix": W["rename_suffix"].get_text(),
+                "rename_sort": W["rename_sort_get"](),
+                "rename_mode": W["rename_mode_get"](),
+            })
+            save_state(state)
+
+        def run_batch(job, label_text):
+            if not files:
+                notify("Add photos first")
+                return
+            cancel.clear()
+            persist()
+            todo = list(files)
+
+            def work():
+                done = errors = 0
+                for i, f in enumerate(todo, 1):
+                    if cancel.is_set():
+                        log("Cancelled.")
+                        break
+                    try:
+                        msg = job(f, i)
+                        done += 1
+                        if msg:
+                            log(msg)
+                    except Exception as e:
+                        errors += 1
+                        log(f"✗ {f.name}: {e}")
+                    set_progress(i / len(todo), f"{i} / {len(todo)}")
+                set_progress(0, "Ready")
+                notify(f"{label_text}: {done} done"
+                       + (f", {errors} failed" if errors else " ✅"))
+                log(f"{label_text} finished: {done} ok, "
+                    f"{errors} failed.")
+            threading.Thread(target=work, daemon=True).start()
+
+        # --- file picking / drag & drop
+        def pick_files(title, patterns, callback, multiple=True):
+            dlg = Gtk.FileDialog(title=title)
+            pics = Path.home() / "Pictures"
+            if pics.is_dir():
+                dlg.set_initial_folder(Gio.File.new_for_path(str(pics)))
+            filt = Gtk.FileFilter()
+            filt.set_name(title)
+            for pat in patterns:
+                filt.add_pattern(pat)
+            store = Gio.ListStore.new(Gtk.FileFilter)
+            store.append(filt)
+            dlg.set_filters(store)
+
+            def done(d, res):
+                try:
+                    if multiple:
+                        model = d.open_multiple_finish(res)
+                        callback([model.get_item(i).get_path()
+                                  for i in range(model.get_n_items())])
+                    else:
+                        callback([d.open_finish(res).get_path()])
+                except GLib.Error:
+                    pass
+            if multiple:
+                dlg.open_multiple(win, None, done)
+            else:
+                dlg.open(win, None, done)
+
+        def pick_folder(callback):
+            dlg = Gtk.FileDialog(title="Choose folder")
+
+            def done(d, res):
+                try:
+                    callback(d.select_folder_finish(res).get_path())
+                except GLib.Error:
+                    pass
+            dlg.select_folder(win, None, done)
+
+        img_patterns = ["*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp",
+                        "*.tif", "*.tiff", "*.gif", "*.ico", "*.avif",
+                        "*.heic", "*.heif"]
+        add_files.connect("clicked", lambda _: pick_files(
+            "Add photos", img_patterns, add_paths))
+        add_folder.connect("clicked", lambda _: pick_folder(
+            lambda p: add_paths([p])))
+        add_hkc.connect("clicked", lambda _: pick_files(
+            "Add encrypted files", ["*.hkencrypt", "*.hkc"],
+            add_paths))
+        clear_btn.connect("clicked",
+                          lambda _: (files.clear(), refresh_list()))
+        out_pick.connect("clicked", lambda _: pick_folder(
+            lambda p: W["output_dir"].set_text(p)))
+        wm_pick.connect("clicked", lambda _: pick_files(
+            "Watermark logo", img_patterns,
+            lambda ps: W["watermark_image"].set_text(ps[0]),
+            multiple=False))
+        listbox.connect("row-selected", lambda *_: refresh_preview())
+        show_original.connect("toggled", lambda *_: refresh_preview())
+        refresh_prev.connect("clicked", lambda *_: refresh_preview())
+        cancel_btn.connect("clicked", lambda _: cancel.set())
+
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+
+        def on_drop(_t, value, _x, _y):
+            add_paths([f.get_path() for f in value.get_files()])
+            return True
+        drop.connect("drop", on_drop)
+        win.add_controller(drop)
+
+        # --- recipes + convert
+        for name, recipe_btn in recipe_btns.items():
+            def on_recipe(_b, n=name):
+                apply_opts_to_ui(hkcore.RECIPES[n])
+                notify(f"Recipe '{n}' loaded — press Convert")
+                refresh_preview()
+            recipe_btn.connect("clicked", on_recipe)
+
+        def do_convert():
+            opts = gather_opts()
+            out = output_base()
+            base = None
+            if files:
+                try:
+                    base = Path(os.path.commonpath(
+                        [str(f.parent) for f in files]))
+                except ValueError:
+                    base = None
+            pattern = W["rename"].get_text().strip()
+            keep = W["keep_structure"].get_active()
+            log(f"Converting {len(files)} file(s) → {out}")
+
+            def job(f, i):
+                if hkcore.is_encrypted_file(f):
+                    raise ValueError("skipped (not a photo)")
+                dst = hkcore.process_file(
+                    f, out, opts, index=i, base_dir=base,
+                    keep_structure=keep, rename_pattern=pattern)
+                return f"✓ {f.name} → {dst}"
+            run_batch(job, "Convert")
+        run_btn.connect("clicked", lambda _: do_convert())
+
+        # --- per-tab Apply buttons (Edit / Watermark / Signature)
+        def _apply_batch(label_text, make_opts):
+            out = output_base()
+            log(f"{label_text} → {out}")
+
+            def job(f, i):
+                if hkcore.is_encrypted_file(f):
+                    raise ValueError("skipped (not a photo)")
+                opts = make_opts(f)
+                dst = hkcore.process_file(f, out, opts, index=i)
+                return f"✓ {f.name} → {dst}"
+            run_batch(job, label_text)
+
+        def _keep_format_opts(f, **over):
+            ext = f.suffix.lower().lstrip(".")
+            ext = {"jpeg": "jpg", "tif": "tiff"}.get(ext, ext)
+            if ext not in hkcore.OUT_FORMATS:
+                ext = "jpg"
+            opts = {**hkcore.DEFAULT_OPTS, "format": ext,
+                    "quality": int(W["quality"].get_value())}
+            opts.update(over)
+            return opts
+
+        def do_apply_edits(_):
+            g = gather_opts()
+            edit_keys = ("rotate", "flip_h", "flip_v", "crop_ratio",
+                         "filter", "brightness", "contrast",
+                         "saturation", "blur_mode", "blur_region",
+                         "blur_strength", "border_px", "border_color")
+            over = {k: g[k] for k in edit_keys}
+            _apply_batch("Apply edits",
+                         lambda f: _keep_format_opts(f, **over))
+        edit_apply_btn.connect("clicked", do_apply_edits)
+
+        def do_apply_watermark(_):
+            if W["watermark_get"]() == "none":
+                notify("Choose Text or Logo image watermark first")
+                return
+            g = gather_opts()
+            over = {k: g[k] for k in
+                    ("watermark_mode", "watermark_text",
+                     "watermark_image", "watermark_pos",
+                     "watermark_opacity", "watermark_size")}
+            _apply_batch("Apply watermark",
+                         lambda f: _keep_format_opts(f, **over))
+        watermark_apply_btn.connect("clicked", do_apply_watermark)
+
+        def do_apply_signature(_):
+            over = {"stamp_author": W["stamp_author"].get_text(),
+                    "stamp_copyright": copyright_line(),
+                    "strip_metadata": W["strip_metadata"].get_active()}
+            _apply_batch("Apply signature",
+                         lambda f: _keep_format_opts(f, **over))
+        signature_apply_btn.connect("clicked", do_apply_signature)
+
+        # --- metadata viewer
+        def show_metadata(_):
+            f = current_file()
+            if not f:
+                notify("Add a photo first")
+                return
+            meta = hkcore.read_metadata(f)
+            meta_label.set_text("\n".join(
+                f"{k}: {v}" for k, v in meta.items()))
+        meta_btn.connect("clicked", show_metadata)
+
+        # --- encryption / master key
+        def master_pub_bytes():
+            if state.get("master_pub"):
+                return base64.b64decode(state["master_pub"])
+            return None
+
+        def refresh_master_status():
+            if state.get("master_fingerprint"):
+                master_badge.set_text("🗝  Master Key: Active")
+                master_badge.remove_css_class("badge-inactive")
+                master_badge.add_css_class("badge-active")
+                fingerprint_chip.set_text(state["master_fingerprint"])
+                fingerprint_chip.set_visible(True)
+                master_status.set_text(
+                    "New encrypted photos can be unlocked with your "
+                    "key file. The app holds only the public key — it "
+                    "cannot decrypt by itself.")
+            else:
+                master_badge.set_text("Master Key: Not set up")
+                master_badge.remove_css_class("badge-active")
+                master_badge.add_css_class("badge-inactive")
+                fingerprint_chip.set_visible(False)
+                master_status.set_text(
+                    "No Master Key enabled yet — encrypted photos "
+                    "will open with password only. Create the Master "
+                    "Key FIRST, before encrypting anything precious.")
+        refresh_master_status()
+
+        def do_encrypt(_):
+            pw = W["enc_password"].get_text()
+            pw2 = W["enc_password2"].get_text()
+            if len(pw) < 4:
+                notify("Password too short (min 4 characters)")
+                return
+            if pw != pw2:
+                notify("Passwords do not match")
+                return
+            out = output_base()
+            pub = master_pub_bytes()
+            log("Encrypting" + (" (Master Key enabled)" if pub else "")
+                + f" → {out}")
+
+            def job(f, i):
+                if hkcore.is_encrypted_file(f):
+                    raise ValueError("already encrypted")
+                dst = hkcore.encrypt_file(
+                    f, out / (f.name + hkcore.ENCRYPTED_EXT),
+                                          pw, master_pub=pub)
+                return f"🔒 {f.name} → {dst.name}"
+            run_batch(job, "Encrypt")
+        encrypt_btn.connect("clicked", do_encrypt)
+
+        def do_decrypt_password(_):
+            pw = W["dec_password"].get_text()
+            if not pw:
+                notify("Enter the password first")
+                return
+            out = output_base()
+
+            def job(f, i):
+                if not hkcore.is_encrypted_file(f):
+                    raise ValueError("not a .hkencrypt file")
+                dst = hkcore.decrypt_file(f, out, password=pw)
+                return f"🔓 {f.name} → {dst.name}"
+            run_batch(job, "Unlock")
+        decrypt_btn.connect("clicked", do_decrypt_password)
+
+        def set_master(pub, fingerprint):
+            state["master_pub"] = base64.b64encode(pub).decode()
+            state["master_fingerprint"] = fingerprint
+            save_state(state)
+            refresh_master_status()
+
+        def do_create_master(_):
+            passphrase = W["master_passphrase"].get_text() or None
+            dlg = Gtk.FileDialog(title="Save your Master Key file")
+            dlg.set_initial_name("hk-master-key.hkkey")
+            docs = Path.home() / "Documents"
+            if docs.is_dir():
+                dlg.set_initial_folder(Gio.File.new_for_path(str(docs)))
+
+            def done(d, res):
+                try:
+                    path = d.save_finish(res).get_path()
+                except GLib.Error:
+                    return
+                try:
+                    saved, pub, fp = hkcore.generate_master_key(
+                        path, passphrase=passphrase)
+                except Exception as e:
+                    notify(f"Master Key failed: {e}")
+                    return
+                set_master(pub, fp)
+                log(f"🗝 Master Key created: {saved} "
+                    f"(fingerprint {fp})")
+                notify("Master Key created — guard that file like a "
+                       "house key!")
+            dlg.save(win, None, done)
+        mk_create.connect("clicked", do_create_master)
+
+        def do_import_master(_):
+            def got(paths):
+                try:
+                    pub, fp, protected = hkcore.read_master_public(
+                        paths[0])
+                except Exception as e:
+                    notify(f"Cannot read key file: {e}")
+                    return
+                set_master(pub, fp)
+                log(f"🗝 Master Key imported, fingerprint {fp}"
+                    + (" (passphrase-protected)" if protected else ""))
+                notify("Master Key enabled for new encryptions")
+            pick_files("Choose Master Key file", ["*.hkkey"], got,
+                       multiple=False)
+        mk_import.connect("clicked", do_import_master)
+
+        def do_remove_master(_):
+            state["master_pub"] = ""
+            state["master_fingerprint"] = ""
+            save_state(state)
+            refresh_master_status()
+            log("Master Key removed from app. Future encryptions will "
+                "be password-only. Old files still need the key file.")
+            notify("Master Key removed from app")
+        mk_remove.connect("clicked", do_remove_master)
+
+        def do_unlock_master(_):
+            passphrase = W["master_passphrase"].get_text() or None
+
+            def got(paths):
+                key_path = paths[0]
+                out = output_base()
+
+                def job(f, i):
+                    if not hkcore.is_encrypted_file(f):
+                        raise ValueError("not a .hkencrypt file")
+                    dst = hkcore.decrypt_file(
+                        f, out, master_key_path=key_path,
+                        master_passphrase=passphrase)
+                    return f"🗝 {f.name} → {dst.name}"
+                run_batch(job, "Master unlock")
+            pick_files("Choose Master Key file", ["*.hkkey"], got,
+                       multiple=False)
+        mk_unlock.connect("clicked", do_unlock_master)
+
+        # --- stego
+        def do_stego_hide(_):
+            f = current_file()
+            msg = W["stego_text"].get_text()
+            if not f or not msg:
+                notify("Pick a photo and write a message first")
+                return
+            try:
+                dst = hkcore.stego_hide(
+                    f, output_base() / (f.stem + "-secret.png"), msg)
+                stego_label.set_text(f"Hidden in {dst}")
+                log(f"🕵 Message hidden → {dst}")
+            except Exception as e:
+                notify(str(e))
+        stego_hide.connect("clicked", do_stego_hide)
+
+        def do_stego_extract(_):
+            f = current_file()
+            if not f:
+                notify("Add a photo first")
+                return
+            try:
+                stego_label.set_text(
+                    "Message: " + hkcore.stego_extract(f))
+            except Exception as e:
+                stego_label.set_text(str(e))
+        stego_extract.connect("clicked", do_stego_extract)
+
+        # --- tools
+        def photos_only():
+            return [f for f in files
+                    if f.suffix.lower() in hkcore.IMAGE_EXTS]
+
+        def tool_job(fn, label_text):
+            def work():
+                try:
+                    msg = fn()
+                    GLib.idle_add(lambda: tools_label.set_text(msg))
+                    log(msg)
+                    notify(label_text + " ✅")
+                except Exception as e:
+                    GLib.idle_add(lambda: tools_label.set_text(str(e)))
+                    notify(str(e))
+            threading.Thread(target=work, daemon=True).start()
+
+        # --- batch rename
+        rename_state = {"plan": None, "undo": []}
+
+        def current_rename_plan():
+            return hkcore.plan_batch_rename(
+                photos_only(),
+                prefix=W["rename_prefix"].get_text(),
+                separator=W["rename_sep_get"](),
+                start=int(W["rename_start"].get_value()),
+                digits=W["rename_digits_get"](),
+                suffix=W["rename_suffix"].get_text(),
+                sort=W["rename_sort_get"](),
+                mode=W["rename_mode_get"](),
+                output_dir=output_base())
+
+        rename_gen = {"n": 0}
+        rename_timer = {"id": None}
+
+        def _rename_preview_now():
+            rename_timer["id"] = None
+            rename_gen["n"] += 1
+            gen = rename_gen["n"]
+            # Snapshot widget values on the UI thread, plan in a
+            # worker (stat/EXIF over hundreds of files must not
+            # block typing or chip clicks).
+            snapshot = dict(
+                files=photos_only(),
+                prefix=W["rename_prefix"].get_text(),
+                separator=W["rename_sep_get"](),
+                start=int(W["rename_start"].get_value()),
+                digits=W["rename_digits_get"](),
+                suffix=W["rename_suffix"].get_text(),
+                sort=W["rename_sort_get"](),
+                mode=W["rename_mode_get"](),
+                output_dir=output_base())
+
+            def work():
+                try:
+                    plan = hkcore.plan_batch_rename(
+                        snapshot["files"],
+                        prefix=snapshot["prefix"],
+                        separator=snapshot["separator"],
+                        start=snapshot["start"],
+                        digits=snapshot["digits"],
+                        suffix=snapshot["suffix"],
+                        sort=snapshot["sort"],
+                        mode=snapshot["mode"],
+                        output_dir=snapshot["output_dir"])
+                except Exception as e:
+                    log(f"Rename preview failed: {e}")
+                    return
+
+                def render():
+                    if gen != rename_gen["n"]:
+                        return False
+                    rename_state["plan"] = plan
+                    while (r := rename_preview_list.get_first_child()):
+                        rename_preview_list.remove(r)
+                    conflicts = 0
+                    for item in plan["items"]:
+                        if item["conflict"]:
+                            conflicts += 1
+                    for item in plan["items"][:200]:
+                        line = Gtk.Box(spacing=8)
+                        old = label(item["src"].name, "rename-old")
+                        old.set_ellipsize(2)
+                        old.set_hexpand(True)
+                        line.append(old)
+                        line.append(label("→", "rename-old"))
+                        new = label(item["new_name"], "rename-new")
+                        new.set_ellipsize(2)
+                        new.set_hexpand(True)
+                        line.append(new)
+                        if item["conflict"]:
+                            line.append(label(f"⚠ {item['conflict']}",
+                                              "rename-warn", wrap=True))
+                        elif item["unchanged"]:
+                            line.append(label("already this name",
+                                              "rename-warn"))
+                        rename_preview_list.append(line)
+                    n = len(plan["items"])
+                    if n > 200:
+                        more = label(
+                            f"…and {n - 200} more (preview shows "
+                            "the first 200)", "rename-warn")
+                        rename_preview_list.append(more)
+                    mode_text = ("in place (same folder)"
+                                 if snapshot["mode"] == "inplace"
+                                 else f"copies into "
+                                      f"{snapshot['output_dir']}")
+                    if n:
+                        rename_count.set_text(
+                            f"{n} photo{'s' if n != 1 else ''} will be "
+                            f"renamed {mode_text}."
+                            + (f"  ⚠ {conflicts} name clash(es) will "
+                               "be skipped — nothing is ever "
+                               "overwritten."
+                               if conflicts
+                               else "  No name clashes. ✅"))
+                    else:
+                        rename_count.set_text(
+                            "Add photos on the left to see the preview.")
+                    if selected_tool["key"] == "rename":
+                        tool_run_btn.set_label(
+                            f"▶  Rename {n} "
+                            f"photo{'s' if n != 1 else ''}"
+                            if n else "Add photos to begin")
+                        tool_run_btn.set_sensitive(bool(n))
+                    return False
+                GLib.idle_add(render)
+            threading.Thread(target=work, daemon=True).start()
+            return False
+
+        def refresh_rename_preview(*_):
+            """Debounced: presets set six fields at once, typing fires
+            per keystroke — collapse into one plan+render."""
+            if rename_timer["id"] is not None:
+                GLib.source_remove(rename_timer["id"])
+            rename_timer["id"] = GLib.timeout_add(
+                140, _rename_preview_now)
+
+        W["refresh_rename"] = refresh_rename_preview
+
+        for preset, pb in preset_btns:
+            def on_preset(_b, preset=preset):
+                _label, prefix, sep, start, digits, suffix = preset
+                W["rename_prefix"].set_text(prefix)
+                W["rename_sep_set"](sep)
+                W["rename_start"].set_value(start)
+                W["rename_digits_set"](digits)
+                W["rename_suffix"].set_text(suffix)
+                refresh_rename_preview()
+            pb.connect("clicked", on_preset)
+        for w_ in (W["rename_prefix"], W["rename_suffix"]):
+            w_.connect("changed", refresh_rename_preview)
+        W["rename_start"].connect("value-changed",
+                                  refresh_rename_preview)
+        W["output_dir"].connect("changed", refresh_rename_preview)
+
+        def do_batch_rename():
+            plan = current_rename_plan()
+            mode = W["rename_mode_get"]()
+            ready = [i for i in plan["items"]
+                     if not i["conflict"] and not i["unchanged"]]
+            if not ready:
+                notify("Nothing to rename — check the preview warnings")
+                return
+            persist()
+
+            def work():
+                try:
+                    result = hkcore.execute_batch_rename(plan, mode=mode)
+                except Exception as e:
+                    log(f"✗ Batch rename failed: {e}")
+                    notify(f"Rename failed: {e}")
+                    return
+                for old, new in result["done"]:
+                    log(f"✏️ {old.name} → {new.name}"
+                        + ("" if mode == "inplace"
+                           else f"  (copy in {new.parent})"))
+                for path, reason in result["skipped"]:
+                    log(f"⚠ skipped {path.name}: {reason}")
+                log(f"Batch rename finished: {len(result['done'])} "
+                    f"renamed, {len(result['skipped'])} skipped.")
+                if mode == "inplace" and result["done"]:
+                    rename_state["undo"] = result["done"]
+                    mapping = {str(o): n for o, n in result["done"]}
+                    for i, f in enumerate(files):
+                        if str(f) in mapping:
+                            files[i] = mapping[str(f)]
+                def finish_ui():
+                    tools_label.set_text(
+                        f"✅ Renamed {len(result['done'])} photo(s)"
+                        + (f", {len(result['skipped'])} skipped "
+                           "(see Log tab)" if result["skipped"] else "")
+                        + (". Undo is available below."
+                           if mode == "inplace" and result["done"]
+                           else ""))
+                    undo_rename_btn.set_visible(
+                        mode == "inplace" and bool(result["done"]))
+                    refresh_list()
+                GLib.idle_add(finish_ui)
+                notify(f"Renamed {len(result['done'])} photos ✅")
+            threading.Thread(target=work, daemon=True).start()
+
+        def confirm_batch_rename():
+            plan = current_rename_plan()
+            mode = W["rename_mode_get"]()
+            ready = [i for i in plan["items"]
+                     if not i["conflict"] and not i["unchanged"]]
+            if not ready:
+                notify("Nothing to rename — check the preview warnings")
+                return
+            if mode == "copy":
+                do_batch_rename()  # copies are safe, no confirmation
+                return
+            example = (f"{ready[0]['src'].name} → "
+                       f"{ready[0]['new_name']}")
+            dlg = Gtk.AlertDialog(
+                message=f"Rename {len(ready)} "
+                        f"photo{'s' if len(ready) != 1 else ''} "
+                        "in place?",
+                detail=f"Example: {example}\n"
+                       "The files keep their folder and extension; "
+                       "only the names change. Nothing is overwritten, "
+                       "and an Undo button appears afterwards.",
+                buttons=["Cancel", "Rename"], cancel_button=0,
+                default_button=1)
+
+            def chosen(d, res):
+                try:
+                    if d.choose_finish(res) == 1:
+                        do_batch_rename()
+                except GLib.Error:
+                    pass
+            dlg.choose(win, None, chosen)
+
+        def do_undo_rename(_):
+            mapping = rename_state["undo"]
+            if not mapping:
+                return
+
+            def work():
+                try:
+                    restored = hkcore.undo_batch_rename(mapping)
+                except Exception as e:
+                    log(f"✗ Undo rename failed: {e}")
+                    notify(f"Undo failed: {e}")
+                    return
+                for new, old in restored:
+                    log(f"↩ {new.name} → {old.name}")
+                log(f"Undo rename finished: {len(restored)} "
+                    "name(s) restored.")
+                back = {str(n): o for n, o in restored}
+                for i, f in enumerate(files):
+                    if str(f) in back:
+                        files[i] = back[str(f)]
+                rename_state["undo"] = []
+
+                def finish_ui():
+                    undo_rename_btn.set_visible(False)
+                    tools_label.set_text(
+                        f"↩ Undone — {len(restored)} original "
+                        "name(s) restored.")
+                    refresh_list()
+                GLib.idle_add(finish_ui)
+                notify("Rename undone ↩")
+            threading.Thread(target=work, daemon=True).start()
+        undo_rename_btn.connect("clicked", do_undo_rename)
+        refresh_rename_preview()
+
+        def run_selected_tool(_):
+            key = selected_tool["key"]
+            if key == "rename":
+                confirm_batch_rename()
+            elif key == "favicon":
+                if not current_file():
+                    notify("Add a photo first")
+                    return
+                tool_job(lambda: "Favicon set: " + ", ".join(
+                    p.name for p in hkcore.make_favicon(
+                        current_file(), output_base())), "Favicon")
+            elif key == "contact":
+                tool_job(
+                    lambda: f"Contact sheet: {hkcore.contact_sheet(photos_only(), output_base() / 'contact-sheet.jpg')}",
+                    "Contact sheet")
+            elif key == "dupes":
+                def dupes():
+                    groups = hkcore.find_duplicates(photos_only())
+                    if not groups:
+                        return "No duplicates found 🎉"
+                    lines = [f"{len(groups)} duplicate group(s) — "
+                             "nothing was deleted:"]
+                    for g in groups:
+                        lines.append("• " + "  |  ".join(
+                            str(p) for p in g))
+                    return "\n".join(lines)
+                tool_job(dupes, "Duplicate scan")
+        tool_run_btn.connect("clicked", run_selected_tool)
+
+        win.present()
+
+        # Docs/screenshot hooks (inert unless env vars are set):
+        # HKIC_LOAD=/path/to/photos HKIC_TAB=Protect
+        load_dir = os.environ.get("HKIC_LOAD")
+        if load_dir:
+            add_paths([load_dir])
+        start_tab = os.environ.get("HKIC_TAB")
+        if start_tab in tab_pages:
+            notebook.set_current_page(tab_pages[start_tab])
+
+    app.connect("activate", on_activate)
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    result = cli(sys.argv[1:])
+    sys.exit(result if result is not None else gui())
