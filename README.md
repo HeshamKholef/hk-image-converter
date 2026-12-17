@@ -128,8 +128,8 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <div align="center">
 
-**Made with ❤️ by [HotShells WSP](https://hotshells.net)**
+Made with ❤️ by HotShells WSP · Website: https://www.hotshells.net
 
-[heshamkholef.com](https://www.heshamkholef.com) · [GitHub @HeshamKholef](https://github.com/HeshamKholef) · HK Media
+
 
 </div>
